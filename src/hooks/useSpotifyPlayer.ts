@@ -1,0 +1,659 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  CrateGenreId,
+  PlaylistItem,
+  SpotifyCrateAlbum,
+  SpotifyStatus,
+  TrackItem,
+} from '../types/bitdepth';
+
+export interface SpotifyDeviceInfo {
+  id: string;
+  name: string;
+  type: string;
+  isActive: boolean;
+}
+
+export interface SpotifyLivePlaybackState {
+  paused: boolean;
+  positionMs: number;
+  durationMs: number;
+  trackUri: string | null;
+}
+
+interface SpotifySdkPlayer {
+  connect: () => Promise<boolean>;
+  disconnect: () => void;
+  activateElement?: () => Promise<void>;
+  togglePlay: () => Promise<void>;
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  seek: (positionMs: number) => Promise<void>;
+  setVolume: (volume: number) => Promise<void>;
+  addListener: (event: string, cb: (payload: unknown) => void) => void;
+}
+
+declare global {
+  interface Window {
+    onSpotifyWebPlaybackSDKReady?: () => void;
+    Spotify?: {
+      Player: new (config: {
+        name: string;
+        getOAuthToken: (cb: (token: string) => void) => void;
+        volume?: number;
+      }) => SpotifySdkPlayer;
+    };
+  }
+}
+
+interface RawTrackResponse {
+  id: string;
+  uri: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  coverUrl: string | null;
+  previewUrl: string | null;
+}
+
+function mapRawTracks(rawTracks: RawTrackResponse[]): TrackItem[] {
+  return (rawTracks || []).map((t) => ({
+    id: t.id,
+    source: 'spotify',
+    title: t.title,
+    artist: t.artist,
+    album: t.album,
+    durationMs: t.durationMs,
+    bpm: 78,
+    sleeveColor: '#2F3D58',
+    labelAccent: '#E89B4C',
+    coverUrl: t.coverUrl,
+    uri: t.uri,
+    previewUrl: t.previewUrl,
+  }));
+}
+
+export function useSpotifyPlayer(
+  onLiveStateChange?: (state: SpotifyLivePlaybackState) => void
+) {
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [status, setStatus] = useState<SpotifyStatus | null>(null);
+  const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
+  const [devices, setDevices] = useState<SpotifyDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sdkDeviceId, setSdkDeviceId] = useState<string | null>(null);
+  const [sdkReady, setSdkReady] = useState(false);
+  const [sdkNotice, setSdkNotice] = useState<string | null>(null);
+
+  const sdkPlayerRef = useRef<SpotifySdkPlayer | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  const onLiveStateRef = useRef(onLiveStateChange);
+  tokenRef.current = sessionToken;
+  onLiveStateRef.current = onLiveStateChange;
+
+  const authHeaders = useCallback((): HeadersInit => {
+    const headers: Record<string, string> = {};
+    if (tokenRef.current) {
+      headers.Authorization = `Bearer ${tokenRef.current}`;
+    }
+    return headers;
+  }, []);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await fetch('/api/spotify/devices', {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { devices?: SpotifyDeviceInfo[] };
+      setDevices(data.devices || []);
+    } catch {
+      // ignore transient errors
+    }
+  }, [authHeaders]);
+
+  const fetchPlaylists = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/spotify/playlists', {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        throw new Error('Could not load Spotify playlists.');
+      }
+      const data = (await res.json()) as {
+        playlists: Array<{
+          id: string;
+          name: string;
+          description: string;
+          trackCount: number;
+          coverUrl: string | null;
+        }>;
+      };
+      setPlaylists(
+        (data.playlists || []).map((p) => ({
+          id: p.id,
+          source: 'spotify',
+          name: p.name,
+          description: p.description,
+          coverUrl: p.coverUrl,
+          trackCount: p.trackCount,
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load Spotify library.');
+    } finally {
+      setLoading(false);
+    }
+  }, [authHeaders]);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/spotify/status', {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as SpotifyStatus;
+      setStatus(data);
+      if (data.connected) {
+        void fetchPlaylists();
+        void refreshDevices();
+      } else {
+        setPlaylists([]);
+        setDevices([]);
+      }
+    } catch {
+      // ignore transient errors on boot
+    }
+  }, [authHeaders, fetchPlaylists, refreshDevices]);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  // Listen for OAuth popup completion via postMessage
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+        return;
+      }
+      if (event.data?.type === 'SPOTIFY_AUTH_SUCCESS') {
+        if (typeof event.data.sessionToken === 'string') {
+          tokenRef.current = event.data.sessionToken;
+          setSessionToken(event.data.sessionToken);
+        }
+        setError(null);
+        void refreshStatus();
+      } else if (event.data?.type === 'SPOTIFY_AUTH_ERROR') {
+        setError(
+          typeof event.data.error === 'string'
+            ? event.data.error
+            : 'Spotify sign-in could not be completed.'
+        );
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [refreshStatus]);
+
+  // Always initialize Spotify Web Playback SDK whenever connected (works with 2026 /me changes!)
+  useEffect(() => {
+    if (!status?.connected) {
+      return;
+    }
+
+    const initPlayer = () => {
+      if (!window.Spotify || sdkPlayerRef.current) return;
+      setSdkNotice('Connecting Bitdepth Web Turntable…');
+
+      const player = new window.Spotify.Player({
+        name: 'Bitdepth 16-Bit Turntable',
+        volume: 0.72,
+        getOAuthToken: (cb) => {
+          fetch('/api/spotify/token', {
+            headers: authHeaders(),
+            credentials: 'include',
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { accessToken?: string } | null) => {
+              if (data?.accessToken) cb(data.accessToken);
+            })
+            .catch(() => {});
+        },
+      });
+
+      player.addListener('ready', (payload) => {
+        const info = payload as { device_id?: string };
+        if (info?.device_id) {
+          setSdkDeviceId(info.device_id);
+          setSelectedDeviceId((prev) => prev || info.device_id!);
+          setSdkReady(true);
+          setSdkNotice(null);
+          void refreshDevices();
+        }
+      });
+
+      player.addListener('not_ready', () => {
+        setSdkReady(false);
+      });
+
+      player.addListener('initialization_error', (payload) => {
+        const info = payload as { message?: string };
+        setSdkReady(false);
+        setSdkNotice(
+          info?.message
+            ? `Browser DRM unavailable (${info.message}). Select any open Spotify device below for full-song playback.`
+            : 'Browser DRM unavailable in this iframe. Select an open Spotify app device below for full-song playback.'
+        );
+        void refreshDevices();
+      });
+
+      player.addListener('authentication_error', () => {
+        setSdkReady(false);
+        setSdkNotice('Spotify session expired. Click Reconnect Spotify.');
+      });
+
+      player.addListener('account_error', () => {
+        setSdkReady(false);
+        setSdkNotice('Spotify Premium is required for full in-browser playback.');
+      });
+
+      player.addListener('player_state_changed', (payload) => {
+        const state = payload as {
+          paused?: boolean;
+          position?: number;
+          duration?: number;
+          track_window?: { current_track?: { uri?: string } };
+        } | null;
+        if (!state || !onLiveStateRef.current) return;
+        onLiveStateRef.current({
+          paused: Boolean(state.paused),
+          positionMs: state.position ?? 0,
+          durationMs: state.duration ?? 0,
+          trackUri: state.track_window?.current_track?.uri ?? null,
+        });
+      });
+
+      void player.connect();
+      sdkPlayerRef.current = player;
+    };
+
+    if (window.Spotify) {
+      initPlayer();
+    } else {
+      window.onSpotifyWebPlaybackSDKReady = initPlayer;
+      if (!document.getElementById('spotify-sdk-script')) {
+        const script = document.createElement('script');
+        script.id = 'spotify-sdk-script';
+        script.src = 'https://sdk.scdn.co/spotify-player.js';
+        script.async = true;
+        document.body.appendChild(script);
+      }
+    }
+
+    return () => {
+      if (sdkPlayerRef.current) {
+        sdkPlayerRef.current.disconnect();
+        sdkPlayerRef.current = null;
+      }
+    };
+  }, [status?.connected, authHeaders, refreshDevices]);
+
+  const connect = useCallback(async () => {
+    setError(null);
+    try {
+      const res = await fetch('/api/spotify/auth-url', { credentials: 'include' });
+      const data = (await res.json()) as {
+        configured: boolean;
+        url?: string;
+        message?: string;
+      };
+
+      if (!data.configured || !data.url) {
+        setError(
+          'Spotify OAuth Client ID and Client Secret are needed on the server before the Spotify popup can open.'
+        );
+        return;
+      }
+
+      const popup = window.open(data.url, 'bitdepth_spotify_oauth', 'width=540,height=680');
+      if (!popup) {
+        setError('Please allow popups for this site so Spotify sign-in can open.');
+      }
+    } catch {
+      setError('Unable to start Spotify sign-in right now.');
+    }
+  }, []);
+
+  const disconnect = useCallback(async () => {
+    if (sdkPlayerRef.current) {
+      sdkPlayerRef.current.disconnect();
+      sdkPlayerRef.current = null;
+    }
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    await fetch('/api/spotify/disconnect', {
+      method: 'POST',
+      headers: authHeaders(),
+      credentials: 'include',
+    }).catch(() => {});
+    tokenRef.current = null;
+    setSessionToken(null);
+    setSdkDeviceId(null);
+    setSelectedDeviceId(null);
+    setSdkReady(false);
+    setSdkNotice(null);
+    setPlaylists([]);
+    setDevices([]);
+    setStatus((prev) => (prev ? { ...prev, connected: false, user: null } : null));
+  }, [authHeaders]);
+
+  const loadPlaylistTracks = useCallback(
+    async (playlistId: string): Promise<TrackItem[]> => {
+      const res = await fetch(`/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        tracks?: RawTrackResponse[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not load tracks for this playlist.');
+      }
+      return mapRawTracks(data.tracks || []);
+    },
+    [authHeaders]
+  );
+
+  const loadLikedTracks = useCallback(async (): Promise<TrackItem[]> => {
+    const res = await fetch('/api/spotify/liked', {
+      headers: authHeaders(),
+      credentials: 'include',
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      tracks?: RawTrackResponse[];
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not load Liked Songs.');
+    }
+    return mapRawTracks(data.tracks || []);
+  }, [authHeaders]);
+
+  const searchTracks = useCallback(
+    async (query: string): Promise<TrackItem[]> => {
+      const trimmed = query.trim();
+      if (!trimmed) return [];
+      const res = await fetch(`/api/spotify/search?q=${encodeURIComponent(trimmed)}`, {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        tracks?: RawTrackResponse[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Spotify search failed.');
+      }
+      return mapRawTracks(data.tracks || []);
+    },
+    [authHeaders]
+  );
+
+  const loadGenreCrateAlbums = useCallback(
+    async (genre: CrateGenreId, seed: number): Promise<SpotifyCrateAlbum[]> => {
+      const params = new URLSearchParams({
+        genre,
+        seed: `${seed}-${Date.now()}`,
+      });
+      const res = await fetch(`/api/spotify/genre-crate?${params.toString()}`, {
+        headers: authHeaders(),
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        albums?: SpotifyCrateAlbum[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not stock this record crate from Spotify.');
+      }
+      return data.albums || [];
+    },
+    [authHeaders]
+  );
+
+  const loadAlbumTracks = useCallback(
+    async (albumId: string): Promise<TrackItem[]> => {
+      const res = await fetch(`/api/spotify/albums/${encodeURIComponent(albumId)}/tracks`, {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        tracks?: RawTrackResponse[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not load tracks for this album.');
+      }
+      return mapRawTracks(data.tracks || []);
+    },
+    [authHeaders]
+  );
+
+  const resolveActiveDeviceId = useCallback((): string | null => {
+    if (selectedDeviceId) return selectedDeviceId;
+    if (sdkReady && sdkDeviceId) return sdkDeviceId;
+    const activeExternal = devices.find((d) => d.isActive) || devices[0];
+    return activeExternal?.id ?? null;
+  }, [selectedDeviceId, sdkReady, sdkDeviceId, devices]);
+
+  const playSpotifyTrack = useCallback(
+    async (
+      track: TrackItem,
+      queue: TrackItem[],
+      volume: number
+    ): Promise<{ played: boolean; notice?: string }> => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+
+      // Unlock browser audio element on direct user click before triggering Web Playback SDK
+      if (sdkPlayerRef.current?.activateElement) {
+        await sdkPlayerRef.current.activateElement().catch(() => {});
+      }
+
+      let targetDevice = resolveActiveDeviceId();
+      if (!targetDevice) {
+        // Refresh available Spotify Connect devices just in case user opened Spotify
+        const devRes = await fetch('/api/spotify/devices', {
+          headers: authHeaders(),
+          credentials: 'include',
+        }).catch(() => null);
+        if (devRes && devRes.ok) {
+          const devData = (await devRes.json()) as { devices?: SpotifyDeviceInfo[] };
+          const list = devData.devices || [];
+          setDevices(list);
+          targetDevice = list.find((d) => d.isActive)?.id || list[0]?.id || null;
+        }
+      }
+
+      if (track.uri) {
+        const queueUris = queue
+          .filter((t) => t.source === 'spotify' && t.uri)
+          .map((t) => t.uri!);
+
+        const res = await fetch('/api/spotify/play', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            deviceId: targetDevice || '',
+            trackUri: track.uri,
+            uris: queueUris,
+          }),
+        });
+
+        if (res.ok) {
+          if (sdkPlayerRef.current && targetDevice === sdkDeviceId) {
+            await sdkPlayerRef.current.setVolume(volume).catch(() => {});
+          }
+          return { played: true };
+        }
+
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+
+        // Only fall back to 30s preview if full-song Spotify Connect/SDK playback failed
+        if (track.previewUrl) {
+          const audio = new Audio(track.previewUrl);
+          audio.volume = volume;
+          previewAudioRef.current = audio;
+          try {
+            await audio.play();
+            return {
+              played: true,
+              notice: 'Playing preview — open Spotify or select a device for full song',
+            };
+          } catch {
+            // fall through to error
+          }
+        }
+
+        return {
+          played: false,
+          notice:
+            errData.error ||
+            'Open Spotify on any device or allow protected media in your browser to play full songs.',
+        };
+      }
+
+      return { played: false, notice: 'Track is missing a Spotify URI.' };
+    },
+    [resolveActiveDeviceId, authHeaders, sdkDeviceId]
+  );
+
+  const pauseSpotify = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+    }
+    const targetDevice = resolveActiveDeviceId();
+    if (sdkPlayerRef.current && sdkReady && targetDevice === sdkDeviceId) {
+      void sdkPlayerRef.current.pause().catch(() => {});
+    } else if (status?.connected) {
+      void fetch('/api/spotify/pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        credentials: 'include',
+        body: JSON.stringify({ deviceId: targetDevice || '' }),
+      }).catch(() => {});
+    }
+  }, [resolveActiveDeviceId, sdkReady, sdkDeviceId, status?.connected, authHeaders]);
+
+  const resumeSpotify = useCallback(() => {
+    if (previewAudioRef.current) {
+      void previewAudioRef.current.play().catch(() => {});
+      return;
+    }
+    if (sdkPlayerRef.current?.activateElement) {
+      void sdkPlayerRef.current.activateElement().catch(() => {});
+    }
+    const targetDevice = resolveActiveDeviceId();
+    if (sdkPlayerRef.current && sdkReady && targetDevice === sdkDeviceId) {
+      void sdkPlayerRef.current.resume().catch(() => {});
+    } else if (status?.connected) {
+      void fetch('/api/spotify/resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        credentials: 'include',
+        body: JSON.stringify({ deviceId: targetDevice || '' }),
+      }).catch(() => {});
+    }
+  }, [resolveActiveDeviceId, sdkReady, sdkDeviceId, status?.connected, authHeaders]);
+
+  const seekSpotify = useCallback(
+    (ms: number) => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.currentTime = ms / 1000;
+        return;
+      }
+      const targetDevice = resolveActiveDeviceId();
+      if (sdkPlayerRef.current && sdkReady && targetDevice === sdkDeviceId) {
+        void sdkPlayerRef.current.seek(ms).catch(() => {});
+      } else if (status?.connected) {
+        void fetch('/api/spotify/seek', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          credentials: 'include',
+          body: JSON.stringify({ positionMs: ms, deviceId: targetDevice || '' }),
+        }).catch(() => {});
+      }
+    },
+    [resolveActiveDeviceId, sdkReady, sdkDeviceId, status?.connected, authHeaders]
+  );
+
+  const setSpotifyVolume = useCallback(
+    (volume: number) => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.volume = volume;
+      }
+      const targetDevice = resolveActiveDeviceId();
+      if (sdkPlayerRef.current && sdkReady && targetDevice === sdkDeviceId) {
+        void sdkPlayerRef.current.setVolume(volume).catch(() => {});
+      } else if (status?.connected) {
+        void fetch('/api/spotify/volume', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          credentials: 'include',
+          body: JSON.stringify({
+            volumePercent: Math.round(volume * 100),
+            deviceId: targetDevice || '',
+          }),
+        }).catch(() => {});
+      }
+    },
+    [resolveActiveDeviceId, sdkReady, sdkDeviceId, status?.connected, authHeaders]
+  );
+
+  return {
+    status,
+    playlists,
+    devices,
+    sdkReady,
+    sdkDeviceId,
+    selectedDeviceId: resolveActiveDeviceId(),
+    selectDevice: setSelectedDeviceId,
+    refreshDevices,
+    sdkNotice,
+    loading,
+    error,
+    connect,
+    disconnect,
+    loadPlaylistTracks,
+    loadLikedTracks,
+    searchTracks,
+    loadGenreCrateAlbums,
+    loadAlbumTracks,
+    playSpotifyTrack,
+    pauseSpotify,
+    resumeSpotify,
+    seekSpotify,
+    setSpotifyVolume,
+  };
+}

@@ -1,0 +1,957 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { lofiSynthEngine } from './audio/lofiSynthEngine';
+import { soundscapeEngine } from './audio/soundscapeEngine';
+import { CharacterStudioDrawer } from './components/CharacterStudioDrawer';
+import { DioramaStage } from './components/DioramaStage';
+import { RecordCratesModal } from './components/RecordCratesModal';
+import { TelescopeModal } from './components/TelescopeModal';
+import { TransportBar } from './components/TransportBar';
+import { TravelLoadingScreen } from './components/TravelLoadingScreen';
+import { VinylCrateDrawer } from './components/VinylCrateDrawer';
+import { WorldMapModal } from './components/WorldMapModal';
+import {
+  BUILTIN_LOFI_PLAYLISTS,
+  DEFAULT_CHARACTER,
+  SCENES,
+} from './data/scenes';
+import { useGoogleAuth } from './hooks/useGoogleAuth';
+import { useSpotifyPlayer } from './hooks/useSpotifyPlayer';
+import type {
+  AmbientChannelId,
+  AmbientLevels,
+  CharacterProfile,
+  HotspotAction,
+  LocationId,
+  QueuedTrackItem,
+  ScenePropsState,
+  SpotifyCrateAlbum,
+  TimeOfDay,
+  TrackItem,
+} from './types/bitdepth';
+
+type ActivePanel =
+  | 'vinyl'
+  | 'record-crates'
+  | 'telescope'
+  | 'character'
+  | 'soundscape'
+  | 'map'
+  | null;
+
+const STORAGE_CHAR_KEY = 'bitdepth_character_v1';
+const STORAGE_LOC_KEY = 'bitdepth_location_v1';
+const STORAGE_TIME_KEY = 'bitdepth_time_v1';
+
+function loadSavedCharacter(): CharacterProfile {
+  try {
+    const raw = localStorage.getItem(STORAGE_CHAR_KEY);
+    if (!raw) return DEFAULT_CHARACTER;
+    const parsed = JSON.parse(raw) as Partial<CharacterProfile>;
+    return { ...DEFAULT_CHARACTER, ...parsed };
+  } catch {
+    return DEFAULT_CHARACTER;
+  }
+}
+
+function loadSavedLocation(): LocationId {
+  try {
+    const raw = localStorage.getItem(STORAGE_LOC_KEY);
+    if (raw && raw in SCENES) return raw as LocationId;
+  } catch {
+    // ignore
+  }
+  return 'cityscape';
+}
+
+function loadSavedTimeOfDay(): TimeOfDay {
+  try {
+    const raw = localStorage.getItem(STORAGE_TIME_KEY);
+    if (raw === 'day' || raw === 'sunset' || raw === 'midnight') return raw;
+    if (raw === 'twilight') return 'sunset';
+    if (raw === 'night') return 'midnight';
+  } catch {
+    // ignore
+  }
+  return 'sunset';
+}
+
+export default function App() {
+  const [locationId, setLocationId] = useState<LocationId>(loadSavedLocation);
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>(loadSavedTimeOfDay);
+  const [character, setCharacter] = useState<CharacterProfile>(loadSavedCharacter);
+  const [activePanel, setActivePanel] = useState<ActivePanel>(null);
+  const [travelDestination, setTravelDestination] = useState<LocationId | null>(null);
+  const [vinylInitialTab, setVinylInitialTab] = useState<'originals' | 'spotify' | 'queue'>(
+    'originals'
+  );
+  const [crateDigSession, setCrateDigSession] = useState(0);
+  const [carriedRecord, setCarriedRecord] = useState<{
+    album: SpotifyCrateAlbum;
+    tracks?: TrackItem[];
+  } | null>(null);
+  const [carryToTurntableRequest, setCarryToTurntableRequest] = useState<{
+    id: number;
+    album: SpotifyCrateAlbum;
+    tracks?: TrackItem[];
+    startTrackIndex?: number;
+  } | null>(null);
+
+  const scene = SCENES[locationId];
+
+  const [ambientLevels, setAmbientLevels] = useState<AmbientLevels>(scene.defaultAmbient);
+  const [ambientMaster, setAmbientMaster] = useState(0.55);
+  const [ambientMuted, setAmbientMuted] = useState(false);
+  const [ambientStarted, setAmbientStarted] = useState(false);
+
+  const [sceneProps, setSceneProps] = useState<ScenePropsState>({
+    rainActive: false,
+    lightsWarm: true,
+    espressoBrewing: false,
+    lanternLit: true,
+    ampWarm: false,
+    trainBoost: 0,
+  });
+
+  const initialQueue = BUILTIN_LOFI_PLAYLISTS[0].tracks ?? [];
+  const [queue, setQueue] = useState<TrackItem[]>(initialQueue);
+  const [upNextQueue, setUpNextQueue] = useState<QueuedTrackItem[]>([]);
+  const [activeTrack, setActiveTrack] = useState<TrackItem | null>(initialQueue[0] ?? null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [progressMs, setProgressMs] = useState(0);
+  const [musicVolume, setMusicVolume] = useState(0.7);
+  const [musicMuted, setMusicMuted] = useState(false);
+  const [beatPulse, setBeatPulse] = useState(0);
+  const [sceneNotice, setSceneNotice] = useState<string | null>(null);
+  const [recordPlaceRequest, setRecordPlaceRequest] = useState<{
+    id: number;
+    track: TrackItem;
+    nextQueue?: TrackItem[];
+    playOnNeedleDrop?: boolean;
+  } | null>(null);
+
+  const noticeTimeoutRef = useRef<number | null>(null);
+  const queueRef = useRef<TrackItem[]>(queue);
+  const upNextQueueRef = useRef<QueuedTrackItem[]>(upNextQueue);
+  const activeTrackRef = useRef<TrackItem | null>(activeTrack);
+  const handleNextTrackRef = useRef<() => void>(() => {});
+  const lastSpotifyStateRef = useRef<{
+    paused: boolean;
+    positionMs: number;
+    durationMs: number;
+    trackUri: string | null;
+  }>({ paused: true, positionMs: 0, durationMs: 0, trackUri: null });
+  const autoAdvanceGuardRef = useRef(0);
+
+  queueRef.current = queue;
+  upNextQueueRef.current = upNextQueue;
+  activeTrackRef.current = activeTrack;
+
+  const spotify = useSpotifyPlayer((liveState) => {
+    const prev = lastSpotifyStateRef.current;
+    lastSpotifyStateRef.current = liveState;
+
+    const currentActive = activeTrackRef.current;
+    if (!currentActive || currentActive.source !== 'spotify') {
+      return;
+    }
+
+    setIsPlaying(!liveState.paused);
+    setProgressMs(liveState.positionMs);
+
+    const now = Date.now();
+    // Detect natural track end (Spotify SDK pauses at 0ms right after finishing a song)
+    const finishedNaturally =
+      liveState.paused &&
+      !prev.paused &&
+      liveState.positionMs === 0 &&
+      prev.durationMs > 2000 &&
+      prev.positionMs >= prev.durationMs - 3500;
+
+    if (finishedNaturally && now - autoAdvanceGuardRef.current > 1200) {
+      autoAdvanceGuardRef.current = now;
+      handleNextTrackRef.current();
+      return;
+    }
+
+    // Detect Spotify advancing to another track URI
+    if (
+      liveState.trackUri &&
+      currentActive.uri &&
+      liveState.trackUri !== currentActive.uri &&
+      now - autoAdvanceGuardRef.current > 1200
+    ) {
+      const firstQueued = upNextQueueRef.current[0];
+      if (firstQueued) {
+        if (firstQueued.track.source === 'spotify' && firstQueued.track.uri === liveState.trackUri) {
+          // Spotify naturally advanced to our queued Spotify song — consume it cleanly
+          setUpNextQueue((list) => list.slice(1));
+          setActiveTrack(firstQueued.track);
+          setProgressMs(liveState.positionMs);
+          return;
+        }
+        // User queued a different song (or a Bitdepth Original) while playing — play it now
+        autoAdvanceGuardRef.current = now;
+        handleNextTrackRef.current();
+        return;
+      }
+
+      // Otherwise sync activeTrack if Spotify moved to another track in our current crate/album
+      const matched = queueRef.current.find((t) => t.uri === liveState.trackUri);
+      if (matched) {
+        setActiveTrack(matched);
+      }
+    }
+  });
+  const googleAuth = useGoogleAuth();
+
+  const flashNotice = useCallback((msg: string) => {
+    setSceneNotice(msg);
+    if (noticeTimeoutRef.current !== null) {
+      window.clearTimeout(noticeTimeoutRef.current);
+    }
+    noticeTimeoutRef.current = window.setTimeout(() => {
+      setSceneNotice(null);
+    }, 2600);
+  }, []);
+
+  // Persist cozy local preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CHAR_KEY, JSON.stringify(character));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [character]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LOC_KEY, locationId);
+    } catch {
+      // ignore
+    }
+  }, [locationId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_TIME_KEY, timeOfDay);
+    } catch {
+      // ignore
+    }
+  }, [timeOfDay]);
+
+  const ensureAmbientStarted = useCallback(
+    (levelsToUse: AmbientLevels) => {
+      soundscapeEngine.initAndStart(levelsToUse, ambientMuted ? 0 : ambientMaster);
+      if (!ambientStarted) {
+        setAmbientStarted(true);
+      }
+    },
+    [ambientMaster, ambientMuted, ambientStarted]
+  );
+
+  // Commit destination scene & crossfade ambient soundscape cleanly during travel loading screen
+  const commitLocationChange = useCallback(
+    (nextLoc: LocationId) => {
+      setLocationId(nextLoc);
+      setCarriedRecord(null);
+      const nextScene = SCENES[nextLoc];
+      setAmbientLevels(nextScene.defaultAmbient);
+      if (ambientStarted) {
+        soundscapeEngine.applyLevels(nextScene.defaultAmbient);
+      }
+    },
+    [ambientStarted]
+  );
+
+  // Start 16-bit travelling loading screen when user clicks a location on the interactive map
+  const handleTravelToLocation = useCallback(
+    (nextLoc: LocationId) => {
+      setActivePanel(null);
+      soundscapeEngine.playLampClickSfx();
+      if (nextLoc === locationId) {
+        flashNotice(`Already at ${SCENES[nextLoc].name}`);
+        return;
+      }
+      setTravelDestination(nextLoc);
+    },
+    [locationId, flashNotice]
+  );
+
+  // Start playing a chosen track (Bitdepth Originals Synth or Spotify)
+  const startTrack = useCallback(
+    async (track: TrackItem, nextQueue?: TrackItem[]) => {
+      if (nextQueue) {
+        setQueue(nextQueue);
+      }
+      setActiveTrack(track);
+      setProgressMs(0);
+      soundscapeEngine.playVinylDropSfx();
+      ensureAmbientStarted(ambientLevels);
+
+      const effectiveVol = musicMuted ? 0 : musicVolume;
+
+      if (track.source === 'lofi') {
+        spotify.pauseSpotify();
+        lofiSynthEngine.setVolume(effectiveVol);
+        lofiSynthEngine.play(track, true);
+        setIsPlaying(true);
+        flashNotice(`Spinning ${track.title}`);
+      } else {
+        lofiSynthEngine.pause();
+        const activeQueue = nextQueue ?? queueRef.current;
+        // Build seamless Spotify playback list: active track + any leading queued Spotify tracks
+        const pending = upNextQueueRef.current;
+        const hasNonSpotifyQueued = pending.some((q) => q.track.source !== 'spotify');
+        let playbackList: TrackItem[];
+        if (hasNonSpotifyQueued) {
+          // Stop Spotify after current track so natural track-end advances cleanly into Bitdepth Originals
+          playbackList = [track];
+        } else if (pending.length > 0) {
+          const pendingTracks = pending.map((q) => q.track);
+          const idxInContext = activeQueue.findIndex((t) => t.id === track.id);
+          const trailingContext =
+            idxInContext >= 0 ? activeQueue.slice(idxInContext + 1) : activeQueue;
+          playbackList = [track, ...pendingTracks, ...trailingContext];
+        } else {
+          playbackList = activeQueue;
+        }
+
+        const result = await spotify.playSpotifyTrack(track, playbackList, effectiveVol);
+        if (result.played) {
+          setIsPlaying(true);
+          flashNotice(result.notice || `Spinning ${track.title}`);
+        } else {
+          setIsPlaying(false);
+          flashNotice(result.notice || 'Could not start Spotify track');
+        }
+      }
+    },
+    [ambientLevels, ensureAmbientStarted, flashNotice, musicMuted, musicVolume, spotify]
+  );
+
+  const handleAddToQueue = useCallback(
+    (track: TrackItem) => {
+      soundscapeEngine.playLampClickSfx();
+      const entry: QueuedTrackItem = {
+        queueId: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        track,
+      };
+      setUpNextQueue((prev) => [...prev, entry]);
+      flashNotice(`Added "${track.title}" to queue`);
+    },
+    [flashNotice]
+  );
+
+  const handleAddTracksToQueue = useCallback(
+    (tracks: TrackItem[], label?: string) => {
+      if (!tracks.length) return;
+      soundscapeEngine.playLampClickSfx();
+      const now = Date.now();
+      const entries: QueuedTrackItem[] = tracks.map((track, idx) => ({
+        queueId: `q-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        track,
+      }));
+      setUpNextQueue((prev) => [...prev, ...entries]);
+      flashNotice(
+        label
+          ? `Added ${tracks.length} tracks from "${label}" to queue`
+          : `Added ${tracks.length} tracks to queue`
+      );
+    },
+    [flashNotice]
+  );
+
+  const handleSelectTrackWithAnimation = useCallback(
+    (track: TrackItem, nextQueue?: TrackItem[]) => {
+      soundscapeEngine.playLampClickSfx();
+      ensureAmbientStarted(ambientLevels);
+      setActivePanel(null);
+      setRecordPlaceRequest({
+        id: Date.now() + Math.random(),
+        track,
+        nextQueue,
+        playOnNeedleDrop: true,
+      });
+    },
+    [ambientLevels, ensureAmbientStarted]
+  );
+
+  const handlePlayFromUpNext = useCallback(
+    (queueId: string) => {
+      const target = upNextQueueRef.current.find((item) => item.queueId === queueId);
+      if (!target) return;
+      const remaining = upNextQueueRef.current.filter((item) => item.queueId !== queueId);
+      upNextQueueRef.current = remaining;
+      setUpNextQueue(remaining);
+      handleSelectTrackWithAnimation(target.track);
+    },
+    [handleSelectTrackWithAnimation]
+  );
+
+  const handleRemoveFromUpNext = useCallback((queueId: string) => {
+    soundscapeEngine.playLampClickSfx();
+    setUpNextQueue((prev) => prev.filter((item) => item.queueId !== queueId));
+  }, []);
+
+  const handleMoveUpNext = useCallback((index: number, direction: -1 | 1) => {
+    soundscapeEngine.playLampClickSfx();
+    setUpNextQueue((prev) => {
+      const targetIdx = index + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleClearUpNext = useCallback(() => {
+    soundscapeEngine.playLampClickSfx();
+    setUpNextQueue([]);
+    flashNotice('Cleared Up Next queue');
+  }, [flashNotice]);
+
+  // Spin a picked Spotify album from the Record Store crates on the Listening Turntable
+  const spinCrateAlbum = useCallback(
+    async (
+      album: SpotifyCrateAlbum,
+      preloadedTracks?: TrackItem[],
+      startTrackIndex = 0
+    ) => {
+      setCarriedRecord(null);
+      try {
+        const tracks =
+          preloadedTracks && preloadedTracks.length > 0
+            ? preloadedTracks
+            : await spotify.loadAlbumTracks(album.id);
+
+        if (!tracks.length) {
+          flashNotice(`No playable tracks found on "${album.title}"`);
+          return;
+        }
+
+        const safeIdx = Math.max(0, Math.min(tracks.length - 1, startTrackIndex));
+        const chosenTrack = tracks[safeIdx];
+
+        if (!spotify.status?.connected) {
+          setQueue(tracks);
+          setActiveTrack(chosenTrack);
+          setProgressMs(0);
+          soundscapeEngine.playVinylDropSfx();
+          flashNotice(`Loaded "${album.title}" — Connect Spotify to spin`);
+          if (spotify.status?.configured) {
+            void spotify.connect();
+          }
+          return;
+        }
+
+        await startTrack(chosenTrack, tracks);
+        flashNotice(`Spinning "${album.title}" by ${album.artist}`);
+      } catch {
+        flashNotice(`Could not load "${album.title}" from Spotify`);
+      }
+    },
+    [flashNotice, spotify, startTrack]
+  );
+
+  const handleBringAlbumToPlayer = useCallback(
+    (album: SpotifyCrateAlbum, preloadedTracks?: TrackItem[], startTrackIndex = 0) => {
+      soundscapeEngine.playLampClickSfx();
+      setCarriedRecord({ album, tracks: preloadedTracks });
+      setActivePanel(null);
+      setCarryToTurntableRequest({
+        id: Date.now() + Math.random(),
+        album,
+        tracks: preloadedTracks,
+        startTrackIndex,
+      });
+    },
+    []
+  );
+
+  const handleNextTrack = useCallback(() => {
+    if (upNextQueueRef.current.length > 0) {
+      const [nextQueued, ...rest] = upNextQueueRef.current;
+      upNextQueueRef.current = rest;
+      setUpNextQueue(rest);
+      void startTrack(nextQueued.track);
+      setRecordPlaceRequest({
+        id: Date.now() + Math.random(),
+        track: nextQueued.track,
+        playOnNeedleDrop: false,
+      });
+      return;
+    }
+
+    const activeList = queueRef.current;
+    if (!activeList.length) return;
+    const current = activeTrackRef.current;
+    const idx = current ? activeList.findIndex((t) => t.id === current.id) : -1;
+    const next = activeList[(idx + 1) % activeList.length];
+    if (next) {
+      void startTrack(next);
+      setRecordPlaceRequest({
+        id: Date.now() + Math.random(),
+        track: next,
+        playOnNeedleDrop: false,
+      });
+    }
+  }, [startTrack]);
+
+  handleNextTrackRef.current = handleNextTrack;
+
+  const handlePrevTrack = useCallback(() => {
+    const activeList = queueRef.current;
+    if (!activeList.length) return;
+    const current = activeTrackRef.current;
+    const idx = current ? activeList.findIndex((t) => t.id === current.id) : 0;
+    const prev = activeList[(idx - 1 + activeList.length) % activeList.length];
+    if (prev) {
+      void startTrack(prev);
+      setRecordPlaceRequest({
+        id: Date.now() + Math.random(),
+        track: prev,
+        playOnNeedleDrop: false,
+      });
+    }
+  }, [startTrack]);
+
+  // Register synth callbacks for beat pulse + auto-advance
+  useEffect(() => {
+    lofiSynthEngine.setCallbacks(
+      () => setBeatPulse((b) => b + 1),
+      () => handleNextTrack()
+    );
+  }, [handleNextTrack]);
+
+  // Progress bar ticker
+  useEffect(() => {
+    if (!isPlaying || !activeTrack) return;
+    const timer = window.setInterval(() => {
+      if (activeTrack.source === 'lofi') {
+        setProgressMs(lofiSynthEngine.getProgressMs());
+      } else {
+        setProgressMs((prev) => {
+          const next = prev + 250;
+          return next >= activeTrack.durationMs ? activeTrack.durationMs : next;
+        });
+        setBeatPulse((b) => b + 1);
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, activeTrack]);
+
+  const handleTogglePlay = useCallback(() => {
+    if (!activeTrack) {
+      const first = queue[0];
+      if (first) void startTrack(first);
+      return;
+    }
+
+    ensureAmbientStarted(ambientLevels);
+
+    if (isPlaying) {
+      if (activeTrack.source === 'lofi') {
+        lofiSynthEngine.pause();
+      } else {
+        spotify.pauseSpotify();
+      }
+      setIsPlaying(false);
+    } else {
+      if (activeTrack.source === 'lofi') {
+        lofiSynthEngine.setVolume(musicMuted ? 0 : musicVolume);
+        lofiSynthEngine.resume();
+        setIsPlaying(true);
+      } else {
+        spotify.resumeSpotify();
+        setIsPlaying(true);
+      }
+    }
+  }, [
+    activeTrack,
+    ambientLevels,
+    ensureAmbientStarted,
+    isPlaying,
+    musicMuted,
+    musicVolume,
+    queue,
+    spotify,
+    startTrack,
+  ]);
+
+  const handleSeek = useCallback(
+    (ms: number) => {
+      setProgressMs(ms);
+      if (activeTrack?.source === 'lofi') {
+        lofiSynthEngine.seek(ms);
+      } else if (activeTrack?.source === 'spotify') {
+        spotify.seekSpotify(ms);
+      }
+    },
+    [activeTrack, spotify]
+  );
+
+  const handleMusicVolumeChange = useCallback(
+    (vol: number) => {
+      setMusicVolume(vol);
+      if (vol > 0 && musicMuted) setMusicMuted(false);
+      lofiSynthEngine.setVolume(vol);
+      spotify.setSpotifyVolume(vol);
+    },
+    [musicMuted, spotify]
+  );
+
+  const handleToggleMusicMute = useCallback(() => {
+    const nextMuted = !musicMuted;
+    setMusicMuted(nextMuted);
+    const vol = nextMuted ? 0 : musicVolume;
+    lofiSynthEngine.setVolume(vol);
+    spotify.setSpotifyVolume(vol);
+  }, [musicMuted, musicVolume, spotify]);
+
+  // Ambient mixer handlers
+  const handleChangeAmbientChannel = useCallback(
+    (channel: AmbientChannelId, value: number) => {
+      const next = { ...ambientLevels, [channel]: value };
+      setAmbientLevels(next);
+      ensureAmbientStarted(next);
+      soundscapeEngine.applyLevels(next);
+    },
+    [ambientLevels, ensureAmbientStarted]
+  );
+
+  const handleChangeAmbientMaster = useCallback(
+    (vol: number) => {
+      setAmbientMaster(vol);
+      if (vol > 0 && ambientMuted) {
+        setAmbientMuted(false);
+        soundscapeEngine.setMuted(false);
+      }
+      ensureAmbientStarted(ambientLevels);
+      soundscapeEngine.setMasterVolume(vol);
+    },
+    [ambientLevels, ambientMuted, ensureAmbientStarted]
+  );
+
+  const handleToggleAmbientMute = useCallback(() => {
+    const nextMuted = !ambientMuted;
+    setAmbientMuted(nextMuted);
+    soundscapeEngine.setMuted(nextMuted);
+  }, [ambientMuted]);
+
+  const handleResetAmbient = useCallback(() => {
+    setAmbientLevels(scene.defaultAmbient);
+    ensureAmbientStarted(scene.defaultAmbient);
+    soundscapeEngine.applyLevels(scene.defaultAmbient);
+    flashNotice(`Restored ${scene.shortName} soundscape`);
+  }, [scene, ensureAmbientStarted, flashNotice]);
+
+  // Interactive Scene Hotspot Dispatcher
+  const handleHotspotAction = useCallback(
+    (action: HotspotAction) => {
+      switch (action) {
+        case 'open-telescope':
+          soundscapeEngine.playTelescopeClickSfx();
+          setActivePanel('telescope');
+          break;
+        case 'open-turntable':
+          if (locationId === 'record-store' && carriedRecord) {
+            void spinCrateAlbum(carriedRecord.album, carriedRecord.tracks, 0);
+            break;
+          }
+          soundscapeEngine.playLampClickSfx();
+          setVinylInitialTab('originals');
+          setActivePanel('vinyl');
+          break;
+        case 'open-crates':
+          soundscapeEngine.playLampClickSfx();
+          setCrateDigSession((n) => n + 1);
+          setActivePanel('record-crates');
+          break;
+        case 'toggle-lights':
+          soundscapeEngine.playLampClickSfx();
+          setSceneProps((prev) => {
+            const next = !prev.lightsWarm;
+            flashNotice(next ? 'Warm lights switched on' : 'Lights dimmed');
+            return { ...prev, lightsWarm: next };
+          });
+          break;
+        case 'toggle-lantern':
+          soundscapeEngine.playLampClickSfx();
+          setSceneProps((prev) => {
+            const next = !prev.lanternLit;
+            flashNotice(next ? 'Camp lantern glowing' : 'Camp lantern dimmed');
+            return { ...prev, lanternLit: next };
+          });
+          break;
+        case 'brew-espresso':
+          soundscapeEngine.playEspressoSteamSfx();
+          setSceneProps((prev) => ({ ...prev, espressoBrewing: true }));
+          flashNotice(`${character.name} is pulling a fresh espresso behind the counter`);
+          window.setTimeout(() => {
+            setSceneProps((prev) => ({ ...prev, espressoBrewing: false }));
+          }, 15000);
+          break;
+        case 'sit-booth':
+          soundscapeEngine.playLampClickSfx();
+          flashNotice(`${character.name} settled into the cedar booth`);
+          break;
+        case 'toggle-rain': {
+          soundscapeEngine.playLampClickSfx();
+          const nextRain = ambientLevels.rain > 0.2 ? 0 : 0.62;
+          const nextLevels = { ...ambientLevels, rain: nextRain };
+          setAmbientLevels(nextLevels);
+          ensureAmbientStarted(nextLevels);
+          soundscapeEngine.applyLevels(nextLevels);
+          setSceneProps((prev) => ({ ...prev, rainActive: nextRain > 0 }));
+          flashNotice(nextRain > 0 ? 'Window rain pattering softly' : 'Rain cleared outside');
+          break;
+        }
+        case 'trigger-train':
+          soundscapeEngine.playTrainRumbleSfx();
+          setSceneProps((prev) => ({ ...prev, trainBoost: prev.trainBoost + 1 }));
+          flashNotice('Evening commuter train passing by');
+          window.setTimeout(() => {
+            setSceneProps((prev) => ({ ...prev, trainBoost: 0 }));
+          }, 3200);
+          break;
+        case 'toggle-amp':
+          soundscapeEngine.playLampClickSfx();
+          setSceneProps((prev) => {
+            const next = !prev.ampWarm;
+            lofiSynthEngine.setAmpWarmthBoost(next);
+            flashNotice(next ? 'Tube amp brightness boosted' : 'Tube amp mellow mode');
+            return { ...prev, ampWarm: next };
+          });
+          break;
+      }
+    },
+    [
+      ambientLevels,
+      carriedRecord,
+      character.name,
+      ensureAmbientStarted,
+      flashNotice,
+      locationId,
+      spinCrateAlbum,
+    ]
+  );
+
+  // Global keyboard shortcuts (Space to play/pause, Escape to close overlays)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+
+      if (e.key === 'Escape' && activePanel && activePanel !== 'record-crates') {
+        setActivePanel(null);
+      } else if (e.code === 'Space' && !isTyping) {
+        e.preventDefault();
+        handleTogglePlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activePanel, handleTogglePlay]);
+
+  const handleCycleTimeOfDay = useCallback(() => {
+    setTimeOfDay((prev) => {
+      const next: TimeOfDay =
+        prev === 'day' ? 'sunset' : prev === 'sunset' ? 'midnight' : 'day';
+      const label = next === 'day' ? 'Daytime' : next === 'sunset' ? 'Golden Sunset' : 'Midnight';
+      flashNotice(`Switched to ${label}`);
+      return next;
+    });
+  }, [flashNotice]);
+
+  const handleOpenSpotify = useCallback(() => {
+    setVinylInitialTab('spotify');
+    setActivePanel('vinyl');
+    if (!spotify.status?.connected && spotify.status?.configured) {
+      void spotify.connect();
+    }
+  }, [spotify]);
+
+  return (
+    <div className="relative w-screen h-screen overflow-hidden bg-[#171320] text-[#F5EFE6]">
+      {/* Borderless Full-Screen 16-Bit Interactive Diorama & Floating 16-Bit HUD Controls */}
+      <DioramaStage
+        scene={scene}
+        mapOpen={activePanel === 'map'}
+        onOpenMap={() => setActivePanel((prev) => (prev === 'map' ? null : 'map'))}
+        timeOfDay={timeOfDay}
+        onCycleTimeOfDay={handleCycleTimeOfDay}
+        character={character}
+        activeTrack={activeTrack}
+        isPlaying={isPlaying}
+        beatPulse={beatPulse}
+        ambientLevels={ambientLevels}
+        ambientMaster={ambientMaster}
+        ambientMuted={ambientMuted}
+        onChangeAmbientChannel={handleChangeAmbientChannel}
+        onChangeAmbientMaster={handleChangeAmbientMaster}
+        onToggleAmbientMute={handleToggleAmbientMute}
+        onResetAmbient={handleResetAmbient}
+        soundscapeOpen={activePanel === 'soundscape'}
+        onToggleSoundscape={() =>
+          setActivePanel((prev) => (prev === 'soundscape' ? null : 'soundscape'))
+        }
+        onCloseSoundscape={() =>
+          setActivePanel((prev) => (prev === 'soundscape' ? null : prev))
+        }
+        sceneProps={sceneProps}
+        onHotspotAction={handleHotspotAction}
+        onOpenCharacterStudio={() => {
+          soundscapeEngine.playLampClickSfx();
+          setActivePanel('character');
+        }}
+        spotifyConnected={Boolean(spotify.status?.connected)}
+        spotifyDisplayName={spotify.status?.user?.displayName}
+        onOpenSpotify={handleOpenSpotify}
+        sceneNotice={sceneNotice}
+        carriedAlbum={carriedRecord?.album ?? null}
+        carryToTurntableRequest={carryToTurntableRequest}
+        recordPlaceRequest={recordPlaceRequest}
+        onDeliverCarriedAlbum={(album, tracks, startIdx) =>
+          void spinCrateAlbum(album, tracks, startIdx)
+        }
+        onCommitPlacedTrack={(track, nextQueue) => void startTrack(track, nextQueue)}
+        onDropCarriedAlbum={() => {
+          soundscapeEngine.playLampClickSfx();
+          setCarriedRecord(null);
+          flashNotice('Put the record back in the crate');
+        }}
+        onQuickPlayCarriedAlbum={() => {
+          if (carriedRecord) {
+            handleBringAlbumToPlayer(carriedRecord.album, carriedRecord.tracks, 0);
+          }
+        }}
+      />
+
+      {/* Floating Bottom-Center 16-Bit Media Player */}
+      <TransportBar
+        track={activeTrack}
+        isPlaying={isPlaying}
+        progressMs={progressMs}
+        musicVolume={musicVolume}
+        musicMuted={musicMuted}
+        queueCount={upNextQueue.length}
+        onTogglePlay={handleTogglePlay}
+        onPrev={handlePrevTrack}
+        onNext={handleNextTrack}
+        onSeek={handleSeek}
+        onChangeVolume={handleMusicVolumeChange}
+        onToggleMusicMute={handleToggleMusicMute}
+        onOpenVinylCrate={() => {
+          setVinylInitialTab(spotify.status?.connected ? 'spotify' : 'originals');
+          setActivePanel('vinyl');
+        }}
+        onOpenQueue={() => {
+          setVinylInitialTab('queue');
+          setActivePanel('vinyl');
+        }}
+      />
+
+      {/* Interactive Drawers & Modals (One Active at a Time) */}
+      <VinylCrateDrawer
+        open={activePanel === 'vinyl'}
+        initialTab={vinylInitialTab}
+        onClose={() => setActivePanel(null)}
+        lofiPlaylists={BUILTIN_LOFI_PLAYLISTS}
+        spotifyPlaylists={spotify.playlists}
+        spotifyStatus={spotify.status}
+        spotifyDevices={spotify.devices}
+        sdkReady={spotify.sdkReady}
+        sdkDeviceId={spotify.sdkDeviceId}
+        selectedDeviceId={spotify.selectedDeviceId}
+        sdkNotice={spotify.sdkNotice}
+        spotifyLoading={spotify.loading}
+        spotifyError={spotify.error}
+        googleAccount={googleAuth.account}
+        googleLoading={googleAuth.loading}
+        googleError={googleAuth.error}
+        activeTrack={activeTrack}
+        isPlaying={isPlaying}
+        contextQueue={queue}
+        upNextQueue={upNextQueue}
+        onSelectTrack={(track, nextQueue) => handleSelectTrackWithAnimation(track, nextQueue)}
+        onAddToQueue={handleAddToQueue}
+        onAddTracksToQueue={handleAddTracksToQueue}
+        onPlayFromUpNext={handlePlayFromUpNext}
+        onRemoveFromUpNext={handleRemoveFromUpNext}
+        onMoveUpNext={handleMoveUpNext}
+        onClearUpNext={handleClearUpNext}
+        onTogglePlay={handleTogglePlay}
+        onPrev={handlePrevTrack}
+        onNext={handleNextTrack}
+        onConnectSpotify={() => void spotify.connect()}
+        onDisconnectSpotify={() => void spotify.disconnect()}
+        onSelectDevice={spotify.selectDevice}
+        onRefreshDevices={() => void spotify.refreshDevices()}
+        onSignInGoogle={() => void googleAuth.signInWithGoogle()}
+        onSignOutGoogle={() => void googleAuth.signOutGoogle()}
+        onLoadSpotifyTracks={spotify.loadPlaylistTracks}
+        onLoadLikedTracks={spotify.loadLikedTracks}
+        onSearchSpotify={spotify.searchTracks}
+      />
+
+      <RecordCratesModal
+        open={activePanel === 'record-crates'}
+        digSession={crateDigSession}
+        onClose={() => setActivePanel(null)}
+        spotifyConnected={Boolean(spotify.status?.connected)}
+        onConnectSpotify={() => void spotify.connect()}
+        onLoadGenreCrate={spotify.loadGenreCrateAlbums}
+        onLoadAlbumTracks={spotify.loadAlbumTracks}
+        onSelectRecord={handleBringAlbumToPlayer}
+        onAddTrackToQueue={handleAddToQueue}
+        onAddAlbumToQueue={handleAddTracksToQueue}
+      />
+
+      <TelescopeModal
+        open={activePanel === 'telescope'}
+        onClose={() => setActivePanel(null)}
+      />
+
+      <CharacterStudioDrawer
+        open={activePanel === 'character'}
+        onClose={() => setActivePanel(null)}
+        profile={character}
+        onChange={setCharacter}
+        isPlaying={isPlaying}
+        beatPulse={beatPulse}
+      />
+
+      <WorldMapModal
+        open={activePanel === 'map'}
+        onClose={() => setActivePanel(null)}
+        currentLocationId={locationId}
+        timeOfDay={timeOfDay}
+        character={character}
+        onSelectDestination={handleTravelToLocation}
+      />
+
+      <TravelLoadingScreen
+        destination={travelDestination ? SCENES[travelDestination] : null}
+        timeOfDay={timeOfDay}
+        character={character}
+        onCommitDestination={() => {
+          if (travelDestination) {
+            commitLocationChange(travelDestination);
+          }
+        }}
+        onComplete={() => {
+          const arrived = travelDestination ? SCENES[travelDestination] : null;
+          setTravelDestination(null);
+          if (arrived) {
+            flashNotice(`Arrived at ${arrived.name}`);
+          }
+        }}
+      />
+    </div>
+  );
+}

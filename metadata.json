@@ -1,0 +1,6 @@
+{
+  "name": "Bitdepth",
+  "description": "A cozy 2D 16-bit SNES pixel-art Spotify web player with interactive locations, procedural soundscapes, customizable drop-in character, vinyl crates, and a NASA APOD telescope.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

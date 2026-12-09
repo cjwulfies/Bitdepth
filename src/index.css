@@ -1,0 +1,350 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Silkscreen", monospace;
+  --font-sans: "Pixelify Sans", "Silkscreen", monospace;
+  --font-mono: "Silkscreen", monospace;
+}
+
+:root {
+  --bg-canvas: #171320;
+  --bg-surface: #221d2e;
+  --bg-elevated: #2e273d;
+  --border-hairline: #3e3552;
+  --text-primary: #f5efe6;
+  --text-secondary: #b6acc2;
+  --accent-amber: #e89b4c;
+  --accent-amber-hover: #f2ac63;
+  --accent-sage: #5ba87d;
+
+  /* Cozy 16-bit SNES Wood & Parchment UI Tokens */
+  --px-ink: #36180a;
+  --px-wood-dark: #5c2a11;
+  --px-wood: #7c3c18;
+  --px-wood-light: #a65828;
+  --px-parchment: #fde2c4;
+  --px-parchment-hi: #fff2e0;
+  --px-parchment-shade: #e2b483;
+  --px-honey: #f7c072;
+  --px-honey-hi: #ffd79a;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+.pixel-art {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.font-pixel {
+  font-family: var(--font-display);
+}
+
+.pixel-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.pixel-scroll::-webkit-scrollbar-track {
+  background: #e2b483;
+  border-left: 2px solid #5c2a11;
+}
+
+.pixel-scroll::-webkit-scrollbar-thumb {
+  background: #7c3c18;
+  border: 2px solid #36180a;
+}
+
+.pixel-scroll::-webkit-scrollbar-thumb:hover {
+  background: #a65828;
+}
+
+/* Crisp stepped 16-bit SNES parchment panel with dark cocoa outline & wood rim */
+.pixel-panel {
+  background-color: var(--px-parchment);
+  color: var(--px-ink);
+  border: 3px solid var(--px-ink);
+  box-shadow:
+    inset 0 3px 0 0 var(--px-parchment-hi),
+    inset 0 -3px 0 0 var(--px-parchment-shade),
+    0 0 0 3px var(--px-wood),
+    0 0 0 6px var(--px-ink),
+    0 8px 0 3px rgba(18, 8, 4, 0.45);
+}
+
+/* Stepped 16-bit parchment bar for floating bottom media player */
+.pixel-bar {
+  background-color: var(--px-parchment);
+  color: var(--px-ink);
+  border: 3px solid var(--px-ink);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-parchment-hi),
+    inset 0 -3px 0 0 var(--px-parchment-shade),
+    0 0 0 2px var(--px-wood),
+    0 0 0 5px var(--px-ink),
+    0 6px 0 2px rgba(18, 8, 4, 0.42);
+}
+
+/* Slightly transparent 16-bit parchment bar for top Now Playing + progress HUD */
+.pixel-bar-translucent {
+  background-color: rgba(253, 226, 196, 0.78);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  color: var(--px-ink);
+  border: 3px solid rgba(54, 24, 10, 0.88);
+  box-shadow:
+    inset 0 2px 0 0 rgba(255, 242, 224, 0.72),
+    inset 0 -2px 0 0 rgba(226, 180, 131, 0.68),
+    0 0 0 2px rgba(124, 60, 24, 0.78),
+    0 0 0 4px rgba(54, 24, 10, 0.82),
+    0 4px 0 2px rgba(18, 8, 4, 0.28);
+}
+
+/* Crisp 16-bit square glyph button */
+.pixel-square-btn {
+  background-color: var(--px-parchment);
+  color: var(--px-ink);
+  border: 3px solid var(--px-ink);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-parchment-hi),
+    inset 0 -3px 0 0 var(--px-parchment-shade),
+    0 0 0 2px var(--px-wood),
+    0 0 0 4px var(--px-ink),
+    0 4px 0 2px rgba(18, 8, 4, 0.45);
+  transition: transform 90ms steps(2), background-color 120ms ease;
+}
+
+.pixel-square-btn:hover {
+  background-color: var(--px-parchment-hi);
+  transform: translateY(-1px);
+}
+
+.pixel-square-btn:active,
+.pixel-square-btn[data-active="true"] {
+  background-color: var(--px-honey);
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-honey-hi),
+    inset 0 -2px 0 0 #d18c3c,
+    0 0 0 2px var(--px-wood),
+    0 0 0 4px var(--px-ink),
+    0 2px 0 2px rgba(18, 8, 4, 0.45);
+}
+
+/* Stepped 16-bit honey title tab perched on top of panels (like "OPTIONS") */
+.pixel-header-tab {
+  background-color: var(--px-honey);
+  color: #ffffff;
+  border: 3px solid var(--px-ink);
+  text-shadow: 0 2px 0 var(--px-wood-dark);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-honey-hi),
+    inset 0 -2px 0 0 #d58e3d,
+    0 3px 0 0 rgba(54, 24, 10, 0.35);
+}
+
+/* Compact 16-bit location button */
+.pixel-chip-btn {
+  background-color: rgba(253, 226, 196, 0.94);
+  color: var(--px-ink);
+  border: 2px solid var(--px-ink);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-parchment-hi),
+    inset 0 -2px 0 0 var(--px-parchment-shade),
+    0 3px 0 0 rgba(18, 8, 4, 0.42);
+  transition: transform 80ms steps(2), background-color 100ms ease;
+}
+
+.pixel-chip-btn:hover {
+  background-color: var(--px-parchment-hi);
+}
+
+.pixel-chip-btn[data-active="true"] {
+  background-color: var(--px-honey);
+  box-shadow:
+    inset 0 2px 0 0 var(--px-honey-hi),
+    inset 0 -2px 0 0 #cc8737,
+    0 2px 0 0 rgba(18, 8, 4, 0.42);
+}
+
+/* Keep legacy dark drawer slider working inside CharacterStudio / VinylCrate */
+input[type="range"].bitdepth-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].bitdepth-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #3e3552;
+}
+
+input[type="range"].bitdepth-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: #e89b4c;
+  margin-top: -4px;
+  box-shadow: 0 0 0 2px #171320;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].bitdepth-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+  background: #f2ac63;
+}
+
+input[type="range"].bitdepth-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #3e3552;
+}
+
+input[type="range"].bitdepth-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #171320;
+  border-radius: 2px;
+  background: #e89b4c;
+}
+
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-vinyl-spin {
+  animation: vinyl-spin 5.5s linear infinite;
+}
+
+.animate-vinyl-paused {
+  animation: vinyl-spin 5.5s linear infinite;
+  animation-play-state: paused;
+}
+
+@keyframes marquee-scroll {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-marquee-continuous {
+  display: inline-flex;
+  width: max-content;
+  will-change: transform;
+  animation: marquee-scroll var(--marquee-duration, 16s) linear infinite;
+}
+
+@keyframes vinyl-slide-platter {
+  0% {
+    transform: translateX(-44px) scale(0.92);
+    opacity: 0.4;
+  }
+  70% {
+    transform: translateX(4px) scale(1.02);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(0px) scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-vinyl-slide-platter {
+  animation: vinyl-slide-platter 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes turntable-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-turntable-spin {
+  animation: turntable-spin 2.2s linear infinite;
+}
+
+.animate-turntable-paused {
+  animation: turntable-spin 2.2s linear infinite;
+  animation-play-state: paused;
+}
+
+@keyframes record-drop-on-platter {
+  0% {
+    transform: translateY(-135%) scale(1.14);
+    opacity: 0.72;
+  }
+  72% {
+    transform: translateY(4%) scale(0.98);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(0%) scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-record-drop-on-platter {
+  animation: record-drop-on-platter 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes pixel-note-pop {
+  0% {
+    transform: translateY(4px);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-14px);
+    opacity: 0;
+  }
+}
+
+.animate-pixel-note-pop {
+  animation: pixel-note-pop 950ms steps(6) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-vinyl-spin,
+  .animate-turntable-spin,
+  .animate-record-drop-on-platter,
+  .animate-marquee-continuous,
+  .animate-vinyl-slide-platter,
+  .animate-pixel-note-pop {
+    animation: none;
+  }
+}
