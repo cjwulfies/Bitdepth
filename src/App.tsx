@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lofiSynthEngine } from './audio/lofiSynthEngine';
 import { soundscapeEngine } from './audio/soundscapeEngine';
 import { CharacterStudioDrawer } from './components/CharacterStudioDrawer';
 import { DioramaStage } from './components/DioramaStage';
 import { RecordCratesModal } from './components/RecordCratesModal';
+import { SavedCrateModal } from './components/SavedCrateModal';
 import { TelescopeModal } from './components/TelescopeModal';
 import { TransportBar } from './components/TransportBar';
 import { TravelLoadingScreen } from './components/TravelLoadingScreen';
@@ -23,6 +24,7 @@ import type {
   HotspotAction,
   LocationId,
   QueuedTrackItem,
+  SavedCrateAlbum,
   ScenePropsState,
   SpotifyCrateAlbum,
   TimeOfDay,
@@ -32,6 +34,7 @@ import type {
 type ActivePanel =
   | 'vinyl'
   | 'record-crates'
+  | 'saved-crate'
   | 'telescope'
   | 'character'
   | 'soundscape'
@@ -41,6 +44,18 @@ type ActivePanel =
 const STORAGE_CHAR_KEY = 'bitdepth_character_v1';
 const STORAGE_LOC_KEY = 'bitdepth_location_v1';
 const STORAGE_TIME_KEY = 'bitdepth_time_v1';
+const STORAGE_SAVED_CRATE_KEY = 'bitdepth_saved_crate_v1';
+
+function loadSavedCrateAlbums(): SavedCrateAlbum[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SAVED_CRATE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedCrateAlbum[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 function loadSavedCharacter(): CharacterProfile {
   try {
@@ -95,6 +110,9 @@ export default function App() {
     tracks?: TrackItem[];
     startTrackIndex?: number;
   } | null>(null);
+  const [localSavedCrate, setLocalSavedCrate] = useState<SavedCrateAlbum[]>(loadSavedCrateAlbums);
+  const [savingToCrate, setSavingToCrate] = useState(false);
+  const [needsSpotifyScopeReconnect, setNeedsSpotifyScopeReconnect] = useState(false);
 
   const scene = SCENES[locationId];
 
@@ -115,7 +133,7 @@ export default function App() {
   const initialQueue = BUILTIN_LOFI_PLAYLISTS[0].tracks ?? [];
   const [queue, setQueue] = useState<TrackItem[]>(initialQueue);
   const [upNextQueue, setUpNextQueue] = useState<QueuedTrackItem[]>([]);
-  const [activeTrack, setActiveTrack] = useState<TrackItem | null>(initialQueue[0] ?? null);
+  const [activeTrack, setActiveTrack] = useState<TrackItem | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [progressMs, setProgressMs] = useState(0);
   const [musicVolume, setMusicVolume] = useState(0.7);
@@ -238,6 +256,62 @@ export default function App() {
       // ignore
     }
   }, [timeOfDay]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_SAVED_CRATE_KEY, JSON.stringify(localSavedCrate));
+    } catch {
+      // ignore
+    }
+  }, [localSavedCrate]);
+
+  // Reset reconnect banner once Spotify reconnects with updated scopes
+  useEffect(() => {
+    if (spotify.status?.connected) {
+      setNeedsSpotifyScopeReconnect(false);
+    }
+  }, [spotify.status?.connected, spotify.savedAlbums.length]);
+
+  const mergedSavedCrate = useMemo<SavedCrateAlbum[]>(() => {
+    const out: SavedCrateAlbum[] = [];
+    const seenAlbumIds = new Set<string>();
+    const seenKeys = new Set<string>();
+
+    // Local crate entries first (most recently added by the user in Bitdepth)
+    for (const item of localSavedCrate) {
+      const key = `${item.title.toLowerCase()}::${item.artist.toLowerCase()}`;
+      if (item.albumId) seenAlbumIds.add(item.albumId);
+      seenKeys.add(key);
+      out.push(item);
+    }
+
+    // Merge real Spotify library saved albums
+    for (const spItem of spotify.savedAlbums) {
+      if (spItem.albumId && seenAlbumIds.has(spItem.albumId)) {
+        // Mark matching local entry as Spotify-synced
+        const existingIdx = out.findIndex((x) => x.albumId === spItem.albumId);
+        if (existingIdx >= 0 && !out[existingIdx].savedToSpotify) {
+          out[existingIdx] = { ...out[existingIdx], savedToSpotify: true };
+        }
+        continue;
+      }
+      const key = `${spItem.title.toLowerCase()}::${spItem.artist.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      if (spItem.albumId) seenAlbumIds.add(spItem.albumId);
+      seenKeys.add(key);
+      out.push(spItem);
+    }
+
+    return out;
+  }, [localSavedCrate, spotify.savedAlbums]);
+
+  const savedAlbumIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of mergedSavedCrate) {
+      if (item.albumId) set.add(item.albumId);
+    }
+    return set;
+  }, [mergedSavedCrate]);
 
   const ensureAmbientStarted = useCallback(
     (levelsToUse: AmbientLevels) => {
@@ -469,6 +543,178 @@ export default function App() {
     []
   );
 
+  const saveEntryToCrateAndSpotify = useCallback(
+    async (entry: {
+      albumId: string | null;
+      trackId: string | null;
+      title: string;
+      artist: string;
+      coverUrl: string | null;
+      releaseYear?: string;
+      totalTracks?: number;
+      sleeveColor?: string;
+      labelAccent?: string;
+      isSpotify: boolean;
+      track?: TrackItem;
+    }) => {
+      setSavingToCrate(true);
+      let syncedToSpotify = false;
+      let resolvedAlbumId = entry.albumId;
+
+      if (entry.isSpotify && spotify.status?.connected && (entry.albumId || entry.trackId)) {
+        const result = await spotify.saveToSpotifyLibrary({
+          albumId: entry.albumId,
+          trackId: entry.trackId,
+        });
+        if (result.saved) {
+          syncedToSpotify = true;
+          if (result.albumId) {
+            resolvedAlbumId = result.albumId;
+          }
+          setNeedsSpotifyScopeReconnect(false);
+        } else if (result.needsReconnect) {
+          setNeedsSpotifyScopeReconnect(true);
+          flashNotice('Added to crate — reconnect Spotify once to sync to your library');
+        } else if (result.error) {
+          flashNotice(result.error);
+        }
+      }
+
+      const nextRecord: SavedCrateAlbum = {
+        id: resolvedAlbumId
+          ? `crate-alb-${resolvedAlbumId}`
+          : entry.trackId
+            ? `crate-trk-${entry.trackId}`
+            : `crate-local-${Date.now()}`,
+        albumId: resolvedAlbumId,
+        trackId: entry.trackId,
+        title: entry.title,
+        artist: entry.artist,
+        coverUrl: entry.coverUrl,
+        releaseYear: entry.releaseYear,
+        totalTracks: entry.totalTracks,
+        sleeveColor: entry.sleeveColor,
+        labelAccent: entry.labelAccent,
+        savedToSpotify: syncedToSpotify,
+        addedAt: Date.now(),
+        track: entry.track,
+      };
+
+      setLocalSavedCrate((prev) => {
+        const filtered = prev.filter((item) => {
+          if (resolvedAlbumId && item.albumId === resolvedAlbumId) return false;
+          if (item.id === nextRecord.id) return false;
+          return !(
+            item.title.toLowerCase() === entry.title.toLowerCase() &&
+            item.artist.toLowerCase() === entry.artist.toLowerCase()
+          );
+        });
+        return [nextRecord, ...filtered].slice(0, 60);
+      });
+
+      setSavingToCrate(false);
+      if (syncedToSpotify) {
+        flashNotice(`Saved "${entry.title}" to Crate & Spotify Library`);
+      } else if (!entry.isSpotify) {
+        flashNotice(`Added "${entry.title}" to your Saved Crate`);
+      } else if (!spotify.status?.connected) {
+        flashNotice(`Added "${entry.title}" to crate — connect Spotify to sync`);
+      }
+    },
+    [flashNotice, spotify]
+  );
+
+  const handleSaveCurrentToCrate = useCallback(() => {
+    if (carriedRecord) {
+      const alb = carriedRecord.album;
+      void saveEntryToCrateAndSpotify({
+        albumId: alb.id,
+        trackId: null,
+        title: alb.title,
+        artist: alb.artist,
+        coverUrl: alb.coverUrl,
+        releaseYear: alb.releaseYear,
+        totalTracks: alb.totalTracks,
+        isSpotify: true,
+      });
+      return;
+    }
+    if (activeTrack) {
+      void saveEntryToCrateAndSpotify({
+        albumId: activeTrack.source === 'spotify' ? activeTrack.albumId ?? null : null,
+        trackId: activeTrack.source === 'spotify' ? activeTrack.id : null,
+        title: activeTrack.album || activeTrack.title,
+        artist: activeTrack.artist,
+        coverUrl: activeTrack.coverUrl,
+        sleeveColor: activeTrack.sleeveColor,
+        labelAccent: activeTrack.labelAccent,
+        isSpotify: activeTrack.source === 'spotify',
+        track: activeTrack.source === 'lofi' ? activeTrack : undefined,
+      });
+    }
+  }, [activeTrack, carriedRecord, saveEntryToCrateAndSpotify]);
+
+  const handleSaveDiscoveredAlbumToCrate = useCallback(
+    (album: SpotifyCrateAlbum) => {
+      void saveEntryToCrateAndSpotify({
+        albumId: album.id,
+        trackId: null,
+        title: album.title,
+        artist: album.artist,
+        coverUrl: album.coverUrl,
+        releaseYear: album.releaseYear,
+        totalTracks: album.totalTracks,
+        isSpotify: true,
+      });
+    },
+    [saveEntryToCrateAndSpotify]
+  );
+
+  const handleSpinSavedCrateAlbum = useCallback(
+    (item: SavedCrateAlbum) => {
+      if (item.albumId) {
+        const albumObj: SpotifyCrateAlbum = {
+          id: item.albumId,
+          uri: `spotify:album:${item.albumId}`,
+          title: item.title,
+          artist: item.artist,
+          coverUrl: item.coverUrl,
+          releaseYear: item.releaseYear || '',
+          totalTracks: item.totalTracks || 0,
+          genre: 'jazz',
+        };
+        handleBringAlbumToPlayer(albumObj);
+        return;
+      }
+      if (item.track) {
+        handleSelectTrackWithAnimation(item.track);
+      }
+    },
+    [handleBringAlbumToPlayer, handleSelectTrackWithAnimation]
+  );
+
+  const handleRemoveSavedCrateAlbum = useCallback(
+    async (item: SavedCrateAlbum) => {
+      setLocalSavedCrate((prev) =>
+        prev.filter((x) => {
+          if (item.albumId && x.albumId === item.albumId) return false;
+          return x.id !== item.id;
+        })
+      );
+      if (item.savedToSpotify && spotify.status?.connected && (item.albumId || item.trackId)) {
+        const res = await spotify.removeFromSpotifyLibrary({
+          albumId: item.albumId,
+          trackId: item.trackId,
+        });
+        if (res.needsReconnect) {
+          setNeedsSpotifyScopeReconnect(true);
+        }
+      }
+      flashNotice(`Removed "${item.title}" from crate`);
+    },
+    [flashNotice, spotify]
+  );
+
   const handleNextTrack = useCallback(() => {
     if (upNextQueueRef.current.length > 0) {
       const [nextQueued, ...rest] = upNextQueueRef.current;
@@ -544,7 +790,9 @@ export default function App() {
   const handleTogglePlay = useCallback(() => {
     if (!activeTrack) {
       const first = queue[0];
-      if (first) void startTrack(first);
+      if (first) {
+        handleSelectTrackWithAnimation(first, queue);
+      }
       return;
     }
 
@@ -571,13 +819,23 @@ export default function App() {
     activeTrack,
     ambientLevels,
     ensureAmbientStarted,
+    handleSelectTrackWithAnimation,
     isPlaying,
     musicMuted,
     musicVolume,
     queue,
     spotify,
-    startTrack,
   ]);
+
+  const handleEjectRecord = useCallback(() => {
+    soundscapeEngine.playLampClickSfx();
+    lofiSynthEngine.pause();
+    spotify.pauseSpotify();
+    setIsPlaying(false);
+    setActiveTrack(null);
+    setProgressMs(0);
+    flashNotice('Removed record from platter');
+  }, [flashNotice, spotify]);
 
   const handleSeek = useCallback(
     (ms: number) => {
@@ -668,6 +926,13 @@ export default function App() {
           setCrateDigSession((n) => n + 1);
           setActivePanel('record-crates');
           break;
+        case 'open-saved-crate':
+          soundscapeEngine.playCrateFlipSfx();
+          if (spotify.status?.connected) {
+            void spotify.fetchSavedAlbums();
+          }
+          setActivePanel('saved-crate');
+          break;
         case 'toggle-lights':
           soundscapeEngine.playLampClickSfx();
           setSceneProps((prev) => {
@@ -734,6 +999,7 @@ export default function App() {
       flashNotice,
       locationId,
       spinCrateAlbum,
+      spotify,
     ]
   );
 
@@ -843,6 +1109,7 @@ export default function App() {
         onTogglePlay={handleTogglePlay}
         onPrev={handlePrevTrack}
         onNext={handleNextTrack}
+        onEject={handleEjectRecord}
         onSeek={handleSeek}
         onChangeVolume={handleMusicVolumeChange}
         onToggleMusicMute={handleToggleMusicMute}
@@ -910,6 +1177,25 @@ export default function App() {
         onSelectRecord={handleBringAlbumToPlayer}
         onAddTrackToQueue={handleAddToQueue}
         onAddAlbumToQueue={handleAddTracksToQueue}
+        onSaveAlbumToCrate={handleSaveDiscoveredAlbumToCrate}
+        savedAlbumIds={savedAlbumIdSet}
+      />
+
+      <SavedCrateModal
+        open={activePanel === 'saved-crate'}
+        onClose={() => setActivePanel(null)}
+        activeTrack={activeTrack}
+        carriedAlbum={carriedRecord?.album ?? null}
+        savedAlbums={mergedSavedCrate}
+        loadingSpotifyAlbums={spotify.savedAlbumsLoading}
+        savingToCrate={savingToCrate}
+        needsSpotifyReconnect={needsSpotifyScopeReconnect}
+        spotifyConnected={Boolean(spotify.status?.connected)}
+        onConnectSpotify={() => void spotify.connect()}
+        onRefreshSpotifyAlbums={() => void spotify.fetchSavedAlbums()}
+        onSaveCurrentToCrate={handleSaveCurrentToCrate}
+        onSpinSavedAlbum={handleSpinSavedCrateAlbum}
+        onRemoveSavedAlbum={(item) => void handleRemoveSavedCrateAlbum(item)}
       />
 
       <TelescopeModal
@@ -939,6 +1225,8 @@ export default function App() {
         destination={travelDestination ? SCENES[travelDestination] : null}
         timeOfDay={timeOfDay}
         character={character}
+        activeTrack={activeTrack}
+        isPlaying={isPlaying}
         onCommitDestination={() => {
           if (travelDestination) {
             commitLocationChange(travelDestination);

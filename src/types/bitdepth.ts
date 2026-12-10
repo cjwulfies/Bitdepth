@@ -93,6 +93,7 @@ export type HotspotAction =
   | 'open-telescope'
   | 'open-turntable'
   | 'open-crates'
+  | 'open-saved-crate'
   | 'toggle-lights'
   | 'brew-espresso'
   | 'sit-booth'
@@ -181,6 +182,7 @@ export interface TrackItem {
   title: string;
   artist: string;
   album: string;
+  albumId?: string | null;
   durationMs: number;
   bpm: number;
   sleeveColor: string;
@@ -251,4 +253,20 @@ export interface SpotifyCrateAlbum {
   releaseYear: string;
   totalTracks: number;
   genre: CrateGenreId;
+}
+
+export interface SavedCrateAlbum {
+  id: string;
+  albumId: string | null;
+  trackId: string | null;
+  title: string;
+  artist: string;
+  coverUrl: string | null;
+  releaseYear?: string;
+  totalTracks?: number;
+  sleeveColor?: string;
+  labelAccent?: string;
+  savedToSpotify: boolean;
+  addedAt: number;
+  track?: TrackItem;
 }

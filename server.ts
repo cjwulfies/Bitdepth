@@ -25,6 +25,7 @@ const SPOTIFY_SCOPES = [
   'user-modify-playback-state',
   'user-read-private',
   'user-library-read',
+  'user-library-modify',
   'user-read-recently-played',
   'playlist-read-private',
   'playlist-read-collaborative',
@@ -489,7 +490,7 @@ async function startServer(): Promise<void> {
     duration_ms?: number;
     preview_url?: string | null;
     artists?: Array<{ name?: string }>;
-    album?: { name?: string; images?: Array<{ url?: string }> };
+    album?: { id?: string; name?: string; images?: Array<{ url?: string }> };
   };
 
   const normalizeSpotifyTrack = (track: RawSpotifyTrack | null | undefined) => {
@@ -503,6 +504,10 @@ async function startServer(): Promise<void> {
       title: track.name || 'Untitled Track',
       artist: (track.artists || []).map((a) => a.name).filter(Boolean).join(', ') || 'Unknown Artist',
       album: track.album?.name || 'Single',
+      albumId:
+        typeof track.album?.id === 'string' && /^[a-zA-Z0-9]{10,40}$/.test(track.album.id)
+          ? track.album.id
+          : null,
       durationMs: track.duration_ms || 180_000,
       coverUrl: isSafeHttpsUrl(bestImg) ? bestImg : isSafeHttpsUrl(images[0]?.url) ? images[0]!.url! : null,
       previewUrl: isSafeHttpsUrl(track.preview_url) ? track.preview_url : null,
@@ -1318,6 +1323,7 @@ async function startServer(): Promise<void> {
                 .filter(Boolean)
                 .join(', ') || 'Unknown Artist',
             album: albumName,
+            albumId,
             durationMs: item.duration_ms || 180_000,
             coverUrl,
             previewUrl: isSafeHttpsUrl(item.preview_url) ? item.preview_url : null,
@@ -1325,9 +1331,314 @@ async function startServer(): Promise<void> {
         })
         .filter((t): t is NonNullable<typeof t> => t !== null);
 
-      res.json({ album: albumName, coverUrl, tracks });
+      res.json({ album: albumName, albumId, coverUrl, tracks });
     } catch {
       res.status(502).json({ error: 'Could not reach Spotify Album API.' });
+    }
+  });
+
+  // --- Spotify User Library Saved Albums Crate (Save / List / Remove) ---
+
+  const SPOTIFY_ID_RE = /^[a-zA-Z0-9]{10,40}$/;
+
+  function verifySameOriginMutation(req: Request): boolean {
+    if (req.headers.authorization?.startsWith('Bearer ')) return true;
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const expectedHost = (
+        (req.headers['x-forwarded-host'] as string) ||
+        req.get('host') ||
+        ''
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      return Boolean(expectedHost && originHost === expectedHost);
+    } catch {
+      return false;
+    }
+  }
+
+  app.get('/api/spotify/library/albums', async (req: Request, res: Response) => {
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Not connected to Spotify.' });
+      return;
+    }
+
+    try {
+      const spRes = await fetch('https://api.spotify.com/v1/me/albums?limit=30', {
+        headers: { Authorization: `Bearer ${active.session.accessToken}` },
+      });
+
+      if (!spRes.ok) {
+        const needsReconnect = spRes.status === 403 || spRes.status === 401;
+        res.status(spRes.status).json({
+          error: needsReconnect
+            ? 'Reconnect Spotify to sync your saved albums crate.'
+            : 'Could not load your Spotify saved albums.',
+          needsReconnect,
+        });
+        return;
+      }
+
+      const data = (await spRes.json()) as {
+        items?: Array<{
+          added_at?: string;
+          album?: RawSpotifyAlbumItem | null;
+        }>;
+      };
+
+      const albums = (data.items || [])
+        .map((entry) => {
+          const alb = entry.album;
+          if (!alb?.id || !SPOTIFY_ID_RE.test(alb.id)) return null;
+          const images = alb.images || [];
+          const preferredImg = images[1]?.url || images[0]?.url;
+          const coverUrl = isSafeHttpsUrl(preferredImg)
+            ? preferredImg
+            : isSafeHttpsUrl(images[0]?.url)
+              ? images[0]!.url!
+              : null;
+          return {
+            id: `sp-album-${alb.id}`,
+            albumId: alb.id,
+            trackId: null,
+            title: (alb.name || 'Untitled Album').trim(),
+            artist:
+              (alb.artists || [])
+                .map((a) => a.name)
+                .filter(Boolean)
+                .join(', ') || 'Unknown Artist',
+            coverUrl,
+            releaseYear:
+              typeof alb.release_date === 'string' && alb.release_date.length >= 4
+                ? alb.release_date.slice(0, 4)
+                : '',
+            totalTracks: typeof alb.total_tracks === 'number' ? alb.total_tracks : 0,
+            savedToSpotify: true,
+            addedAt: entry.added_at ? Date.parse(entry.added_at) || Date.now() : Date.now(),
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
+
+      res.json({ albums });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
+    }
+  });
+
+  app.put('/api/spotify/library/save', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Connect Spotify to save albums to your library.' });
+      return;
+    }
+
+    const rawAlbumId = typeof req.body?.albumId === 'string' ? req.body.albumId.trim() : '';
+    const rawTrackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
+
+    if (rawAlbumId && !SPOTIFY_ID_RE.test(rawAlbumId)) {
+      res.status(400).json({ error: 'Invalid Spotify album ID.' });
+      return;
+    }
+    if (rawTrackId && !SPOTIFY_ID_RE.test(rawTrackId)) {
+      res.status(400).json({ error: 'Invalid Spotify track ID.' });
+      return;
+    }
+    if (!rawAlbumId && !rawTrackId) {
+      res.status(400).json({ error: 'Provide a Spotify albumId or trackId to save.' });
+      return;
+    }
+
+    try {
+      let resolvedAlbumId = rawAlbumId;
+
+      // If only a trackId was supplied, resolve its parent album so we save the full album to the user's Spotify library
+      if (!resolvedAlbumId && rawTrackId) {
+        const trackRes = await fetch(
+          `https://api.spotify.com/v1/tracks/${encodeURIComponent(rawTrackId)}`,
+          {
+            headers: { Authorization: `Bearer ${active.session.accessToken}` },
+          }
+        );
+        if (trackRes.ok) {
+          const trackData = (await trackRes.json()) as { album?: { id?: string } };
+          if (trackData.album?.id && SPOTIFY_ID_RE.test(trackData.album.id)) {
+            resolvedAlbumId = trackData.album.id;
+          }
+        }
+      }
+
+      if (resolvedAlbumId) {
+        let saveRes = await fetch(
+          `https://api.spotify.com/v1/me/albums?ids=${encodeURIComponent(resolvedAlbumId)}`,
+          {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${active.session.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ids: [resolvedAlbumId] }),
+          }
+        );
+
+        // Support Spotify 2026 unified /v1/me/library endpoint if /v1/me/albums is unavailable
+        if (saveRes.status === 404 || saveRes.status === 410) {
+          const uriParam = encodeURIComponent(`spotify:album:${resolvedAlbumId}`);
+          saveRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${active.session.accessToken}` },
+          });
+        }
+
+        if (!saveRes.ok && saveRes.status !== 204) {
+          const errText = await saveRes.text().catch(() => '');
+          const isScopeErr =
+            saveRes.status === 403 ||
+            saveRes.status === 401 ||
+            /scope|insufficient/i.test(errText);
+          res.status(saveRes.status).json({
+            error: isScopeErr
+              ? 'Reconnect Spotify once to grant library save permission.'
+              : 'Could not save this album to your Spotify library.',
+            needsReconnect: isScopeErr,
+          });
+          return;
+        }
+
+        res.json({ saved: true, target: 'album', albumId: resolvedAlbumId });
+        return;
+      }
+
+      // Fallback: save track to Liked Songs if no parent album ID was found
+      let trackSaveRes = await fetch(
+        `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(rawTrackId)}`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${active.session.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ids: [rawTrackId] }),
+        }
+      );
+
+      if (trackSaveRes.status === 404 || trackSaveRes.status === 410) {
+        const uriParam = encodeURIComponent(`spotify:track:${rawTrackId}`);
+        trackSaveRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${active.session.accessToken}` },
+        });
+      }
+
+      if (!trackSaveRes.ok && trackSaveRes.status !== 204) {
+        const isScopeErr = trackSaveRes.status === 403 || trackSaveRes.status === 401;
+        res.status(trackSaveRes.status).json({
+          error: isScopeErr
+            ? 'Reconnect Spotify once to grant library save permission.'
+            : 'Could not save this track to your Spotify library.',
+          needsReconnect: isScopeErr,
+        });
+        return;
+      }
+
+      res.json({ saved: true, target: 'track', albumId: null });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
+    }
+  });
+
+  app.delete('/api/spotify/library/save', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Not connected to Spotify.' });
+      return;
+    }
+
+    const rawAlbumId = typeof req.body?.albumId === 'string' ? req.body.albumId.trim() : '';
+    const rawTrackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
+
+    if (rawAlbumId && !SPOTIFY_ID_RE.test(rawAlbumId)) {
+      res.status(400).json({ error: 'Invalid Spotify album ID.' });
+      return;
+    }
+    if (rawTrackId && !SPOTIFY_ID_RE.test(rawTrackId)) {
+      res.status(400).json({ error: 'Invalid Spotify track ID.' });
+      return;
+    }
+    if (!rawAlbumId && !rawTrackId) {
+      res.status(400).json({ error: 'Provide a Spotify albumId or trackId to remove.' });
+      return;
+    }
+
+    try {
+      if (rawAlbumId) {
+        let delRes = await fetch(
+          `https://api.spotify.com/v1/me/albums?ids=${encodeURIComponent(rawAlbumId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${active.session.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ids: [rawAlbumId] }),
+          }
+        );
+        if (delRes.status === 404 || delRes.status === 410) {
+          const uriParam = encodeURIComponent(`spotify:album:${rawAlbumId}`);
+          delRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${active.session.accessToken}` },
+          });
+        }
+        if (!delRes.ok && delRes.status !== 204) {
+          const isScopeErr = delRes.status === 403 || delRes.status === 401;
+          res.status(delRes.status).json({
+            error: isScopeErr
+              ? 'Reconnect Spotify to remove albums from your Spotify library.'
+              : 'Could not remove album from Spotify library.',
+            needsReconnect: isScopeErr,
+          });
+          return;
+        }
+      } else if (rawTrackId) {
+        let delRes = await fetch(
+          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(rawTrackId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${active.session.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ids: [rawTrackId] }),
+          }
+        );
+        if (delRes.status === 404 || delRes.status === 410) {
+          const uriParam = encodeURIComponent(`spotify:track:${rawTrackId}`);
+          delRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${active.session.accessToken}` },
+          });
+        }
+        if (!delRes.ok && delRes.status !== 204) {
+          res.status(delRes.status).json({ error: 'Could not remove track from Spotify library.' });
+          return;
+        }
+      }
+      res.json({ removed: true });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
     }
   });
 

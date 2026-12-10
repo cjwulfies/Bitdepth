@@ -4,18 +4,18 @@ import type {
   PlaylistItem,
   SceneConfig,
 } from '../types/bitdepth';
-import cityscapeDayImg from '../assets/images/scene_cityscape_day_flatrail_1796754004714.jpg';
-import cityscapeSunsetImg from '../assets/images/scene_cityscape_sunset_flatrail_v2_1796754023259.jpg';
-import cityscapeMidnightImg from '../assets/images/scene_cityscape_midnight_flatrail_1796754005058.jpg';
-import hilltopDayImg from '../assets/images/scene_hilltop_day_1796753109162.jpg';
-import hilltopSunsetImg from '../assets/images/scene_hilltop_1796750702627.jpg';
-import hilltopMidnightImg from '../assets/images/scene_hilltop_midnight_1796753107236.jpg';
-import coffeeShopDayImg from '../assets/images/scene_coffee_shop_day_opengap_1796755762428.jpg';
-import coffeeShopSunsetImg from '../assets/images/scene_coffee_shop_sunset_opengap_1796756302546.jpg';
-import coffeeShopMidnightImg from '../assets/images/scene_coffee_shop_midnight_opengap_1796756304474.jpg';
-import recordStoreDayImg from '../assets/images/scene_record_store_day_1796753108380.jpg';
-import recordStoreSunsetImg from '../assets/images/scene_record_store_1796750701641.jpg';
-import recordStoreMidnightImg from '../assets/images/scene_record_store_midnight_1796756304854.jpg';
+import cityscapeDayImg from '../assets/images/scene_cityscape_day_noturntable.jpg';
+import cityscapeSunsetImg from '../assets/images/scene_cityscape_sunset_noturntable.jpg';
+import cityscapeMidnightImg from '../assets/images/scene_cityscape_midnight_noturntable.jpg';
+import hilltopDayImg from '../assets/images/scene_hilltop_day_clean_v4.jpg';
+import hilltopSunsetImg from '../assets/images/scene_hilltop_sunset_clean_v4.jpg';
+import hilltopMidnightImg from '../assets/images/scene_hilltop_midnight_clean_v4.jpg';
+import coffeeShopDayImg from '../assets/images/scene_coffee_shop_day_noturntable.jpg';
+import coffeeShopSunsetImg from '../assets/images/scene_coffee_shop_sunset_noturntable.jpg';
+import coffeeShopMidnightImg from '../assets/images/scene_coffee_shop_midnight_noturntable.jpg';
+import recordStoreDayImg from '../assets/images/scene_record_store_day_clean_v3.jpg';
+import recordStoreSunsetImg from '../assets/images/scene_record_store_sunset_clean_v3.jpg';
+import recordStoreMidnightImg from '../assets/images/scene_record_store_midnight_clean_v3.jpg';
 
 export const DEFAULT_CHARACTER: CharacterProfile = {
   name: 'Milo',
@@ -739,6 +739,35 @@ export const SCENES: Record<LocationId, SceneConfig> = {
         },
       },
       {
+        id: 'store-saved-crate',
+        label: 'Saved Vinyl Crate',
+        action: 'open-saved-crate',
+        x: 70,
+        y: 38,
+        w: 13,
+        h: 21,
+        outlinePolygons: [
+          [
+            [72.7, 38.9],
+            [81.4, 42.4],
+            [82.4, 46.0],
+            [82.4, 57.8],
+            [73.5, 57.8],
+            [70.6, 51.6],
+            [70.6, 43.8],
+          ],
+        ],
+        interactTarget: {
+          x: 60,
+          y: 80,
+          facingLeft: false,
+          activity: 'crates',
+          scaleMultiplier: 0.92,
+          actionDelayMs: 420,
+          activityDurationMs: 2000,
+        },
+      },
+      {
         id: 'store-turntable',
         label: 'Listening Turntable',
         action: 'open-turntable',
@@ -773,36 +802,19 @@ export const SCENES: Record<LocationId, SceneConfig> = {
       },
       {
         id: 'store-lamp',
-        label: 'Toggle Banker Lamp',
+        label: 'Toggle String Lights',
         action: 'toggle-lights',
-        x: 72,
-        y: 35,
-        w: 10,
-        h: 20,
-        outlinePolygons: [
-          [
-            [74.2, 35.8],
-            [80.3, 35.8],
-            [81.1, 39.2],
-            [80.6, 41.8],
-            [78.3, 42.0],
-            [78.0, 50.6],
-            [79.8, 52.0],
-            [79.6, 53.8],
-            [75.1, 53.8],
-            [74.8, 52.0],
-            [76.6, 50.6],
-            [76.6, 41.8],
-            [73.1, 41.6],
-            [72.9, 39.0],
-          ],
-        ],
+        x: 4,
+        y: 0,
+        w: 33,
+        h: 15,
+        labelPosition: 'bottom',
         interactTarget: {
-          x: 60,
+          x: 46,
           y: 78,
-          facingLeft: false,
+          facingLeft: true,
           activity: 'lights',
-          scaleMultiplier: 0.88,
+          scaleMultiplier: 0.9,
           actionDelayMs: 240,
           activityDurationMs: 1300,
         },

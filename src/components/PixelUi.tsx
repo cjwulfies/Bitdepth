@@ -808,3 +808,31 @@ export function PixelRecordGlyph({ size = 20 }: { size?: number }) {
   );
 }
 
+/**
+ * 16-bit Pixel Eject glyph for lifting a record off the turntable platter.
+ */
+export function PixelEjectGlyph() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 12 12"
+      shapeRendering="crispEdges"
+      className="pixel-art shrink-0"
+      aria-hidden="true"
+    >
+      {/* Upward 16-bit pixel triangle */}
+      <rect x="5" y="2" width="2" height="1" fill="#36180A" />
+      <rect x="4" y="3" width="4" height="1" fill="#36180A" />
+      <rect x="3" y="4" width="6" height="1" fill="#36180A" />
+      <rect x="2" y="5" width="8" height="2" fill="#36180A" />
+      <rect x="5" y="3" width="2" height="1" fill="#7C3C18" />
+      <rect x="4" y="4" width="4" height="1" fill="#7C3C18" />
+      {/* Base eject bar */}
+      <rect x="2" y="8" width="8" height="2" fill="#36180A" />
+      <rect x="3" y="8" width="6" height="1" fill="#7C3C18" />
+    </svg>
+  );
+}
+
+

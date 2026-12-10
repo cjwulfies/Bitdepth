@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CrateGenreId,
   PlaylistItem,
+  SavedCrateAlbum,
   SpotifyCrateAlbum,
   SpotifyStatus,
   TrackItem,
@@ -52,6 +53,7 @@ interface RawTrackResponse {
   title: string;
   artist: string;
   album: string;
+  albumId?: string | null;
   durationMs: number;
   coverUrl: string | null;
   previewUrl: string | null;
@@ -64,6 +66,7 @@ function mapRawTracks(rawTracks: RawTrackResponse[]): TrackItem[] {
     title: t.title,
     artist: t.artist,
     album: t.album,
+    albumId: t.albumId ?? null,
     durationMs: t.durationMs,
     bpm: 78,
     sleeveColor: '#2F3D58',
@@ -80,6 +83,8 @@ export function useSpotifyPlayer(
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [status, setStatus] = useState<SpotifyStatus | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
+  const [savedAlbums, setSavedAlbums] = useState<SavedCrateAlbum[]>([]);
+  const [savedAlbumsLoading, setSavedAlbumsLoading] = useState(false);
   const [devices, setDevices] = useState<SpotifyDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -154,6 +159,25 @@ export function useSpotifyPlayer(
     }
   }, [authHeaders]);
 
+  const fetchSavedAlbums = useCallback(async (): Promise<SavedCrateAlbum[]> => {
+    setSavedAlbumsLoading(true);
+    try {
+      const res = await fetch('/api/spotify/library/albums', {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { albums?: SavedCrateAlbum[] };
+      const list = data.albums || [];
+      setSavedAlbums(list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setSavedAlbumsLoading(false);
+    }
+  }, [authHeaders]);
+
   const refreshStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/spotify/status', {
@@ -165,15 +189,17 @@ export function useSpotifyPlayer(
       setStatus(data);
       if (data.connected) {
         void fetchPlaylists();
+        void fetchSavedAlbums();
         void refreshDevices();
       } else {
         setPlaylists([]);
+        setSavedAlbums([]);
         setDevices([]);
       }
     } catch {
       // ignore transient errors on boot
     }
-  }, [authHeaders, fetchPlaylists, refreshDevices]);
+  }, [authHeaders, fetchPlaylists, fetchSavedAlbums, refreshDevices]);
 
   useEffect(() => {
     void refreshStatus();
@@ -356,6 +382,7 @@ export function useSpotifyPlayer(
     setSdkReady(false);
     setSdkNotice(null);
     setPlaylists([]);
+    setSavedAlbums([]);
     setDevices([]);
     setStatus((prev) => (prev ? { ...prev, connected: false, user: null } : null));
   }, [authHeaders]);
@@ -450,6 +477,101 @@ export function useSpotifyPlayer(
         throw new Error(data.error || 'Could not load tracks for this album.');
       }
       return mapRawTracks(data.tracks || []);
+    },
+    [authHeaders]
+  );
+
+  const saveToSpotifyLibrary = useCallback(
+    async (payload: {
+      albumId?: string | null;
+      trackId?: string | null;
+    }): Promise<{
+      saved: boolean;
+      target?: 'album' | 'track';
+      albumId?: string | null;
+      needsReconnect?: boolean;
+      error?: string;
+    }> => {
+      try {
+        const res = await fetch('/api/spotify/library/save', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            albumId: payload.albumId || '',
+            trackId: payload.trackId || '',
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          saved?: boolean;
+          target?: 'album' | 'track';
+          albumId?: string | null;
+          needsReconnect?: boolean;
+          error?: string;
+        };
+        if (!res.ok) {
+          return {
+            saved: false,
+            needsReconnect: Boolean(data.needsReconnect),
+            error: data.error || 'Could not save to your Spotify library.',
+          };
+        }
+        void fetchSavedAlbums();
+        return {
+          saved: true,
+          target: data.target,
+          albumId: data.albumId ?? payload.albumId ?? null,
+        };
+      } catch {
+        return {
+          saved: false,
+          error: 'Could not reach Spotify right now.',
+        };
+      }
+    },
+    [authHeaders, fetchSavedAlbums]
+  );
+
+  const removeFromSpotifyLibrary = useCallback(
+    async (payload: {
+      albumId?: string | null;
+      trackId?: string | null;
+    }): Promise<{ removed: boolean; needsReconnect?: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/spotify/library/save', {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            albumId: payload.albumId || '',
+            trackId: payload.trackId || '',
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          removed?: boolean;
+          needsReconnect?: boolean;
+          error?: string;
+        };
+        if (!res.ok) {
+          return {
+            removed: false,
+            needsReconnect: Boolean(data.needsReconnect),
+            error: data.error || 'Could not remove from your Spotify library.',
+          };
+        }
+        if (payload.albumId) {
+          setSavedAlbums((prev) => prev.filter((item) => item.albumId !== payload.albumId));
+        }
+        return { removed: true };
+      } catch {
+        return { removed: false, error: 'Could not reach Spotify right now.' };
+      }
     },
     [authHeaders]
   );
@@ -634,6 +756,8 @@ export function useSpotifyPlayer(
   return {
     status,
     playlists,
+    savedAlbums,
+    savedAlbumsLoading,
     devices,
     sdkReady,
     sdkDeviceId,
@@ -650,6 +774,9 @@ export function useSpotifyPlayer(
     searchTracks,
     loadGenreCrateAlbums,
     loadAlbumTracks,
+    fetchSavedAlbums,
+    saveToSpotifyLibrary,
+    removeFromSpotifyLibrary,
     playSpotifyTrack,
     pauseSpotify,
     resumeSpotify,

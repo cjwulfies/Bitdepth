@@ -17,10 +17,10 @@ import type {
 import { PixelAlbumCover } from './PixelAlbumCover';
 import { PixelCharacterSprite } from './PixelCharacterSprite';
 import {
-  SceneTurntableOverlay,
+  RecordPlayerSprite,
   type TurntablePlacementPhase,
   type TurntableRecordVisual,
-} from './SceneTurntableOverlay';
+} from './RecordPlayerSprite';
 import {
   PixelCharacterGlyph,
   PixelMapGlyph,
@@ -306,17 +306,17 @@ export function DioramaStage({
           setRecordPlacingAnim({ record, phase: 'lowering' });
         }, 420);
 
-        // Phase 3: Drop tonearm needle onto the spinning record & fire playback!
+        // Phase 3: Swing tonearm needle from side onto the record plate, drop down & fire playback!
         scheduleStep(() => {
           setRecordPlacingAnim({ record, phase: 'needle' });
           onNeedleTouchdown?.();
         }, 880);
 
-        // Phase 4: Settle cleanly back into idle listening groove while the record keeps spinning!
+        // Phase 4: Settle cleanly back into idle listening groove after the needle touches down!
         scheduleStep(() => {
           setRecordPlacingAnim(null);
           setActivity('idle');
-        }, 1540);
+        }, 1740);
       },
       placeSpot.scale
     );
@@ -425,7 +425,7 @@ export function DioramaStage({
       scene.id === 'cityscape'
         ? { x: 64, y: 196 }
         : scene.id === 'hilltop'
-          ? { x: 158, y: 185 }
+          ? { x: 162, y: 152 }
           : scene.id === 'coffee-shop'
             ? { x: 422, y: 194 }
             : { x: 416, y: 158 };
@@ -1242,8 +1242,8 @@ export function DioramaStage({
           </>
         )}
 
-        {/* 5b-ii. Live 16-Bit Spinning Vinyl LP & Tonearm directly on the physical record player */}
-        <SceneTurntableOverlay
+        {/* 5b-ii. Standalone 16-Bit Record Player Sprite on top of the clean turntable base plate */}
+        <RecordPlayerSprite
           locationId={scene.id}
           activeTrack={activeTrack}
           pendingRecord={recordPlacingAnim?.record ?? null}
@@ -1258,9 +1258,10 @@ export function DioramaStage({
                   : 'idle') as TurntablePlacementPhase
           }
           timeOfDay={timeOfDay}
+          zIndexClass={scene.id === 'hilltop' ? 'z-[9]' : 'z-[16]'}
         />
 
-        {/* 5c. Evenly Spread Full-Area Warm Lamp Illumination Layer (sits at z-[17] ABOVE foreground furniture, character & spinning record so zero clipping seams appear) */}
+        {/* 5c. Evenly Spread Full-Area Warm Lamp Illumination Layer (sits at z-[17] ABOVE foreground furniture, character & record player sprite so all glow washes naturally OVER the turntable) */}
         <div
           aria-hidden="true"
           className="absolute inset-0 z-[17] pointer-events-none transition-opacity duration-500"
@@ -1269,14 +1270,42 @@ export function DioramaStage({
             mixBlendMode: 'screen',
             background:
               scene.id === 'record-store'
-                ? 'radial-gradient(ellipse 95% 95% at 77% 44%, rgba(255, 198, 108, 0.28) 0%, rgba(248, 178, 86, 0.16) 28%, rgba(242, 162, 72, 0.08) 58%, rgba(235, 148, 60, 0.03) 86%, transparent 100%), radial-gradient(ellipse 80% 80% at 24% 48%, rgba(248, 176, 86, 0.09) 0%, rgba(240, 158, 70, 0.04) 55%, transparent 100%)'
+                ? 'radial-gradient(ellipse 92% 85% at 22% 20%, rgba(255, 198, 108, 0.22) 0%, rgba(246, 174, 84, 0.11) 42%, rgba(238, 156, 68, 0.04) 76%, transparent 100%), radial-gradient(ellipse 68% 74% at 88% 30%, rgba(255, 192, 102, 0.20) 0%, rgba(246, 170, 82, 0.11) 46%, rgba(236, 150, 64, 0.04) 80%, transparent 100%)'
                 : scene.id === 'coffee-shop'
-                  ? 'radial-gradient(ellipse 95% 90% at 48% 36%, rgba(255, 196, 106, 0.22) 0%, rgba(246, 174, 84, 0.12) 42%, rgba(238, 156, 68, 0.05) 75%, transparent 100%), radial-gradient(ellipse 65% 65% at 22% 34%, rgba(255, 198, 112, 0.12) 0%, transparent 72%)'
+                  ? 'radial-gradient(ellipse 95% 90% at 48% 36%, rgba(255, 196, 106, 0.22) 0%, rgba(246, 174, 84, 0.12) 42%, rgba(238, 156, 68, 0.05) 75%, transparent 100%), radial-gradient(ellipse 65% 65% at 22% 34%, rgba(255, 198, 112, 0.12) 0%, transparent 72%), radial-gradient(ellipse 46% 52% at 74% 38%, rgba(255, 208, 122, 0.20) 0%, rgba(248, 176, 88, 0.10) 48%, transparent 86%)'
                   : scene.id === 'hilltop'
                     ? 'radial-gradient(ellipse 72% 72% at 82% 64%, rgba(255, 200, 106, 0.30) 0%, rgba(246, 178, 84, 0.15) 28%, rgba(238, 158, 70, 0.06) 58%, transparent 92%)'
                     : 'radial-gradient(ellipse 85% 75% at 34% 26%, rgba(255, 194, 102, 0.22) 0%, rgba(246, 170, 82, 0.11) 38%, rgba(236, 150, 68, 0.04) 72%, transparent 100%)',
           }}
         />
+
+        {/* 5d. Dedicated Coffee Shop Foreground Sunbeam & Hanging Edison Glow (always at z-[17] ABOVE RecordPlayerSprite so golden window light washes naturally OVER the turntable) */}
+        {scene.id === 'coffee-shop' && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 z-[17] pointer-events-none transition-opacity duration-700"
+            style={{
+              mixBlendMode: 'screen',
+              background:
+                timeOfDay === 'midnight'
+                  ? 'radial-gradient(ellipse 42% 48% at 75% 40%, rgba(255, 204, 118, 0.16) 0%, rgba(246, 172, 86, 0.07) 52%, transparent 88%)'
+                  : 'linear-gradient(128deg, transparent 52%, rgba(255, 214, 134, 0.15) 62%, rgba(255, 204, 120, 0.08) 70%, transparent 79%), radial-gradient(ellipse 40% 46% at 75% 40%, rgba(255, 210, 126, 0.12) 0%, transparent 80%)',
+            }}
+          />
+        )}
+
+        {/* 5e. Dedicated Hilltop Midnight Full-Scene Moonlight Wash (sits at z-[17] ABOVE RecordPlayerSprite & meadow so the cool blue moonlight cohesively covers the ENTIRE record player and hillside) */}
+        {scene.id === 'hilltop' && timeOfDay === 'midnight' && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 z-[17] pointer-events-none transition-opacity duration-700"
+            style={{
+              mixBlendMode: 'screen',
+              background:
+                'radial-gradient(ellipse 96% 90% at 74% 22%, rgba(126, 172, 240, 0.15) 0%, rgba(100, 146, 222, 0.11) 48%, rgba(78, 122, 202, 0.08) 80%, rgba(62, 102, 180, 0.04) 100%)',
+            }}
+          />
+        )}
       </div>
 
       {/* 6. Floating Top-Left Square 16-Bit Map Glyph Button & Spotify Button */}

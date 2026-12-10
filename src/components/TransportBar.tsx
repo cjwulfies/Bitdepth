@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { TrackItem } from '../types/bitdepth';
 import {
+  PixelEjectGlyph,
   PixelNextGlyph,
   PixelPauseGlyph,
   PixelPlayGlyph,
@@ -22,6 +23,7 @@ interface TransportBarProps {
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
+  onEject?: () => void;
   onSeek: (ms: number) => void;
   onChangeVolume: (v: number) => void;
   onToggleMusicMute: () => void;
@@ -52,6 +54,7 @@ export function TransportBar({
   onTogglePlay,
   onPrev,
   onNext,
+  onEject,
   onSeek,
   onChangeVolume,
   onToggleMusicMute,
@@ -63,7 +66,7 @@ export function TransportBar({
 
   const durationMs = track?.durationMs ?? 180_000;
   const clampedProgress = Math.min(progressMs, durationMs);
-  const songName = track ? track.title : 'Bitdepth Originals';
+  const songName = track ? track.title : 'NO RECORD ON PLATTER';
   const fullNowPlayingText = `NOW PLAYING: ${songName}`;
   const marqueeDurationSec = Math.max(14, Math.round(fullNowPlayingText.length * 0.48));
   const effectiveVolume = musicMuted ? 0 : musicVolume;
@@ -161,13 +164,26 @@ export function TransportBar({
         </div>
       </div>
 
-      {/* 2. Bottom-Center Separate Containerized Playback Buttons (Prev · Start/Stop · Skip) */}
+      {/* 2. Bottom-Center Separate Containerized Playback Buttons (Eject · Prev · Play/Pause · Skip · Queue) */}
       <div
         role="region"
         aria-label="Playback controls"
         onClick={(e) => e.stopPropagation()}
-        className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-4 select-none"
+        className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 sm:gap-4 select-none"
       >
+        {onEject && (
+          <button
+            type="button"
+            disabled={!track}
+            onClick={onEject}
+            title={track ? 'Eject record from turntable' : 'No record on platter'}
+            aria-label="Eject record from turntable"
+            className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
+          >
+            <PixelEjectGlyph />
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onPrev}
@@ -198,15 +214,7 @@ export function TransportBar({
         >
           <PixelNextGlyph />
         </button>
-      </div>
 
-      {/* 3. Bottom-Right Queue Button + Volume Button with Pop-Up Vertical 16-Bit Slider */}
-      <div
-        role="region"
-        aria-label="Queue and volume controls"
-        onClick={(e) => e.stopPropagation()}
-        className="fixed bottom-5 right-4 z-30 flex items-center gap-3 select-none"
-      >
         <button
           type="button"
           onClick={onOpenQueue}
@@ -229,7 +237,15 @@ export function TransportBar({
             </span>
           )}
         </button>
+      </div>
 
+      {/* 3. Bottom-Right Volume Button with Pop-Up Vertical 16-Bit Slider */}
+      <div
+        role="region"
+        aria-label="Volume control"
+        onClick={(e) => e.stopPropagation()}
+        className="fixed bottom-5 right-4 z-30 flex items-center gap-3 select-none"
+      >
         <div ref={volumeWrapRef} className="relative">
           {volumeOpen && (
             <div

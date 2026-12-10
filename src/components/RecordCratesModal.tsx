@@ -24,6 +24,8 @@ interface RecordCratesModalProps {
   ) => void;
   onAddTrackToQueue?: (track: TrackItem) => void;
   onAddAlbumToQueue?: (tracks: TrackItem[], albumTitle: string) => void;
+  onSaveAlbumToCrate?: (album: SpotifyCrateAlbum) => void;
+  savedAlbumIds?: Set<string>;
 }
 
 interface GenreCrateMeta {
@@ -249,6 +251,8 @@ export function RecordCratesModal({
   onSelectRecord,
   onAddTrackToQueue,
   onAddAlbumToQueue,
+  onSaveAlbumToCrate,
+  savedAlbumIds,
 }: RecordCratesModalProps) {
   const [selectedGenre, setSelectedGenre] = useState<CrateGenreId | null>(null);
   const [crateCache, setCrateCache] = useState<Partial<Record<CrateGenreId, SpotifyCrateAlbum[]>>>(
@@ -1098,12 +1102,12 @@ export function RecordCratesModal({
                       </div>
                     )}
 
-                    {/* Primary Select Record Button + Secondary Queue Album Button */}
-                    <div className="flex items-stretch gap-2">
+                    {/* Primary Select Record Button + Save to Crate + Secondary Queue Album Button */}
+                    <div className="flex flex-wrap items-stretch gap-2">
                       <button
                         type="button"
                         onClick={() => onSelectRecord(clickedAlbum, activeTracks, 0)}
-                        className="flex-1 py-3 px-3 font-pixel text-xs font-bold uppercase tracking-wide cursor-pointer transition-transform active:translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#36180A]"
+                        className="flex-1 min-w-[150px] py-3 px-3 font-pixel text-xs font-bold uppercase tracking-wide cursor-pointer transition-transform active:translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#36180A]"
                         style={{
                           backgroundColor: '#F3B25B',
                           color: '#2A1308',
@@ -1114,6 +1118,33 @@ export function RecordCratesModal({
                       >
                         Select Record &amp; Play
                       </button>
+                      {onSaveAlbumToCrate && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            soundscapeEngine.playLampClickSfx();
+                            onSaveAlbumToCrate(clickedAlbum);
+                          }}
+                          title={
+                            savedAlbumIds?.has(clickedAlbum.id)
+                              ? `"${clickedAlbum.title}" is saved in your crate`
+                              : `Add "${clickedAlbum.title}" to your Saved Crate & Spotify library`
+                          }
+                          className="px-3 py-3 font-pixel text-[10px] font-bold uppercase whitespace-nowrap shrink-0 cursor-pointer transition-transform active:translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#36180A]"
+                          style={{
+                            backgroundColor: savedAlbumIds?.has(clickedAlbum.id)
+                              ? '#6CC48E'
+                              : '#E88B63',
+                            color: '#2A1308',
+                            border: '3px solid #36180A',
+                            boxShadow: savedAlbumIds?.has(clickedAlbum.id)
+                              ? 'inset 0 2px 0 0 #9AE5B6, inset 0 -3px 0 0 #459666, 0 3px 0 0 rgba(36, 14, 5, 0.45)'
+                              : 'inset 0 2px 0 0 #FFB494, inset 0 -3px 0 0 #B55632, 0 3px 0 0 rgba(36, 14, 5, 0.45)',
+                          }}
+                        >
+                          {savedAlbumIds?.has(clickedAlbum.id) ? '♥ In Crate' : '+ Save Crate'}
+                        </button>
+                      )}
                       {onAddAlbumToQueue && activeTracks.length > 0 && (
                         <button
                           type="button"

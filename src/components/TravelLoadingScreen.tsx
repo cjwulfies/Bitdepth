@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CharacterProfile, SceneConfig, TimeOfDay } from '../types/bitdepth';
+import type { CharacterProfile, SceneConfig, TimeOfDay, TrackItem } from '../types/bitdepth';
 import { PixelCharacterSprite } from './PixelCharacterSprite';
 import { PixelTimeGlyph } from './PixelUi';
+import { RecordPlayerSprite } from './RecordPlayerSprite';
 
 interface TravelLoadingScreenProps {
   destination: SceneConfig | null;
   timeOfDay: TimeOfDay;
   character: CharacterProfile;
+  activeTrack?: TrackItem | null;
+  isPlaying?: boolean;
   onCommitDestination: () => void;
   onComplete: () => void;
 }
@@ -25,6 +28,8 @@ export function TravelLoadingScreen({
   destination,
   timeOfDay,
   character,
+  activeTrack = null,
+  isPlaying = false,
   onCommitDestination,
   onComplete,
 }: TravelLoadingScreenProps) {
@@ -102,18 +107,35 @@ export function TravelLoadingScreen({
         fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
     >
-      {/* Full-screen destination 16-bit pixel art backdrop */}
-      <img
-        src={destination.images[timeOfDay]}
-        alt={destination.name}
-        referrerPolicy="no-referrer"
-        className="absolute inset-0 w-full h-full object-cover pixel-art scale-[1.02]"
-      />
+      {/* Full-screen destination 16-bit pixel art backdrop + full standalone record player sprite (isolated at z-0 so dark vignette covers both!) */}
+      <div className="pointer-events-none absolute inset-0 isolate z-0 overflow-hidden flex items-center justify-center">
+        <div
+          className="relative shrink-0"
+          style={{
+            width: 'max(100vw, calc(100vh * 16 / 9))',
+            height: 'max(100vh, calc(100vw * 9 / 16))',
+          }}
+        >
+          <img
+            src={destination.images[timeOfDay]}
+            alt={destination.name}
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover pixel-art"
+          />
+          <RecordPlayerSprite
+            locationId={destination.id}
+            activeTrack={activeTrack}
+            isPlaying={isPlaying}
+            placementPhase="idle"
+            timeOfDay={timeOfDay}
+          />
+        </div>
+      </div>
 
-      {/* Retro 16-bit dark vignette + subtle CRT pixel scanlines */}
+      {/* Retro 16-bit dark vignette + subtle CRT pixel scanlines (z-[5] above the isolated z-0 stage + turntable sprite!) */}
       <div
         aria-hidden="true"
-        className="absolute inset-0"
+        className="pointer-events-none absolute inset-0 z-[5]"
         style={{
           background:
             'radial-gradient(circle at 50% 42%, rgba(16, 10, 24, 0.25) 0%, rgba(12, 8, 18, 0.72) 72%, rgba(8, 5, 14, 0.92) 100%)',
@@ -121,7 +143,7 @@ export function TravelLoadingScreen({
       />
       <div
         aria-hidden="true"
-        className="absolute inset-0 opacity-20 pointer-events-none"
+        className="pointer-events-none absolute inset-0 z-[5] opacity-20"
         style={{
           backgroundImage:
             'repeating-linear-gradient(0deg, rgba(0,0,0,0.65) 0px, rgba(0,0,0,0.65) 2px, transparent 2px, transparent 4px)',
