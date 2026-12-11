@@ -50,3 +50,17 @@ export const serviceCredentialsRelations = relations(serviceCredentials, ({ one 
     references: [users.id],
   }),
 }));
+
+export const spotifySessionsTable = pgTable('spotify_sessions', {
+  id: text('id').primaryKey(),
+  accessToken: text('access_token').notNull(),
+  refreshToken: text('refresh_token').notNull(),
+  expiresAt: text('expires_at').notNull(),
+  userId: text('user_id').notNull(),
+  displayName: text('display_name').notNull(),
+  product: text('product').notNull(),
+  imageUrl: text('image_url'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+

@@ -5,6 +5,10 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { getReadOnlyServiceSecrets } from './src/db/credentials.ts';
+import { db } from './src/db/index.ts';
+import { spotifySessionsTable } from './src/db/schema.ts';
+import { eq } from 'drizzle-orm';
+
 
 dotenv.config();
 
@@ -113,7 +117,34 @@ function extractSessionId(req: Request): string | null {
 async function getValidSpotifySession(req: Request): Promise<{ sid: string; session: SpotifySession } | null> {
   const sid = extractSessionId(req);
   if (!sid) return null;
-  const session = spotifySessions.get(sid);
+  let session = spotifySessions.get(sid);
+  if (!session) {
+    try {
+      const rows = await db
+        .select()
+        .from(spotifySessionsTable)
+        .where(eq(spotifySessionsTable.id, sid))
+        .limit(1);
+      if (rows.length > 0) {
+        const row = rows[0];
+        session = {
+          accessToken: row.accessToken,
+          refreshToken: row.refreshToken,
+          expiresAt: Number(row.expiresAt),
+          user: {
+            id: row.userId,
+            displayName: row.displayName,
+            product: row.product,
+            imageUrl: row.imageUrl,
+          },
+        };
+        spotifySessions.set(sid, session);
+      }
+    } catch {
+      // ignore db error
+    }
+  }
+
   if (!session) return null;
 
   if (Date.now() > session.expiresAt - 60_000 && session.refreshToken) {
@@ -146,6 +177,33 @@ async function getValidSpotifySession(req: Request): Promise<{ sid: string; sess
           session.expiresAt = Date.now() + refreshed.expires_in * 1000;
           if (refreshed.refresh_token) {
             session.refreshToken = refreshed.refresh_token;
+          }
+          spotifySessions.set(sid, session);
+          try {
+            await db
+              .insert(spotifySessionsTable)
+              .values({
+                id: sid,
+                accessToken: session.accessToken,
+                refreshToken: session.refreshToken,
+                expiresAt: String(session.expiresAt),
+                userId: session.user.id,
+                displayName: session.user.displayName,
+                product: session.user.product,
+                imageUrl: session.user.imageUrl,
+                updatedAt: new Date(),
+              })
+              .onConflictDoUpdate({
+                target: spotifySessionsTable.id,
+                set: {
+                  accessToken: session.accessToken,
+                  refreshToken: session.refreshToken,
+                  expiresAt: String(session.expiresAt),
+                  updatedAt: new Date(),
+                },
+              });
+          } catch {
+            // ignore
           }
         }
       } catch {
@@ -387,12 +445,40 @@ async function startServer(): Promise<void> {
       }
 
       const sessionId = crypto.randomBytes(32).toString('hex');
-      spotifySessions.set(sessionId, {
+      const newSession: SpotifySession = {
         accessToken: tokenData.access_token,
         refreshToken: tokenData.refresh_token || '',
         expiresAt: Date.now() + tokenData.expires_in * 1000,
         user,
-      });
+      };
+      spotifySessions.set(sessionId, newSession);
+      try {
+        await db
+          .insert(spotifySessionsTable)
+          .values({
+            id: sessionId,
+            accessToken: newSession.accessToken,
+            refreshToken: newSession.refreshToken,
+            expiresAt: String(newSession.expiresAt),
+            userId: user.id,
+            displayName: user.displayName,
+            product: user.product,
+            imageUrl: user.imageUrl,
+            updatedAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: spotifySessionsTable.id,
+            set: {
+              accessToken: newSession.accessToken,
+              refreshToken: newSession.refreshToken,
+              expiresAt: String(newSession.expiresAt),
+              updatedAt: new Date(),
+            },
+          });
+      } catch {
+        // ignore db error
+      }
+
 
       res.setHeader(
         'Set-Cookie',
@@ -2338,10 +2424,15 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.post('/api/spotify/disconnect', (req: Request, res: Response) => {
+  app.post('/api/spotify/disconnect', async (req: Request, res: Response) => {
     const sid = extractSessionId(req);
     if (sid) {
       spotifySessions.delete(sid);
+      try {
+        await db.delete(spotifySessionsTable).where(eq(spotifySessionsTable.id, sid));
+      } catch {
+        // ignore
+      }
     }
     res.setHeader(
       'Set-Cookie',
