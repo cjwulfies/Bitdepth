@@ -4,12 +4,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
-import {
-  getReadOnlyServiceSecrets,
-  getReadOnlyUserProfile,
-} from './src/db/credentials.ts';
-import { requireAuth } from './src/middleware/auth.ts';
-import type { AuthRequest } from './src/middleware/auth.ts';
+import { getReadOnlyServiceSecrets } from './src/db/credentials.ts';
 
 dotenv.config();
 
@@ -225,27 +220,6 @@ async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '100kb' }));
-
-  // --- Firebase Authenticated Read-Only Account Verification ---
-  // Strictly read-only: public users cannot insert, update, or delete any database rows.
-  app.get('/api/account/me', requireAuth, async (req: AuthRequest, res: Response) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        res.status(401).json({ error: 'Unauthorized' });
-        return;
-      }
-      const record = await getReadOnlyUserProfile(uid);
-      res.json({
-        uid,
-        email: req.user?.email ?? null,
-        role: record?.role ?? 'listener',
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to load account.';
-      res.status(500).json({ error: message });
-    }
-  });
 
   // --- Spotify OAuth & API Routes (One-Way Server-Side Secret Access) ---
 
