@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { getReadOnlyServiceSecrets } from './src/db/credentials.ts';
-import { db } from './src/db/index.ts';
+import { db, isDatabaseConfigured, pool } from './src/db/index.ts';
 import { spotifySessionsTable } from './src/db/schema.ts';
 import { eq } from 'drizzle-orm';
 
@@ -49,6 +49,7 @@ interface SpotifySession {
 interface OAuthStateEntry {
   createdAt: number;
   redirectUri: string;
+  nonceHash: string;
 }
 
 type ApodVideoKind = 'youtube' | 'vimeo' | 'direct' | 'external';
@@ -68,8 +69,72 @@ interface ApodEntry {
   source: 'nasa-live' | 'archive-fallback';
 }
 
-const oauthStates = new Map<string, OAuthStateEntry>();
-const spotifySessions = new Map<string, SpotifySession>();
+const STATE_COOKIE_NAME = 'bitdepth_spotify_oauth_nonce';
+const SESSION_COOKIE_NAME = 'bitdepth_spotify_sid';
+const MAX_OAUTH_STATES = 1000;
+const MAX_SPOTIFY_SESSIONS = 5000;
+
+const globalOAuthStore = globalThis as typeof globalThis & {
+  __bitdepthOAuthStates?: Map<string, OAuthStateEntry>;
+  __bitdepthSpotifySessions?: Map<string, SpotifySession>;
+};
+
+const oauthStates = (globalOAuthStore.__bitdepthOAuthStates ??= new Map<string, OAuthStateEntry>());
+const spotifySessions = (globalOAuthStore.__bitdepthSpotifySessions ??= new Map<string, SpotifySession>());
+
+let spotifySessionsTableReady: Promise<boolean> | null = null;
+
+async function ensureSpotifySessionsTable(): Promise<boolean> {
+  if (!isDatabaseConfigured()) return false;
+  if (!spotifySessionsTableReady) {
+    spotifySessionsTableReady = pool
+      .query(`
+        CREATE TABLE IF NOT EXISTS spotify_sessions (
+          id TEXT PRIMARY KEY,
+          access_token TEXT NOT NULL,
+          refresh_token TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          product TEXT NOT NULL,
+          image_url TEXT,
+          created_at TIMESTAMP DEFAULT NOW() NOT NULL,
+          updated_at TIMESTAMP DEFAULT NOW() NOT NULL
+        );
+      `)
+      .then(() => true)
+      .catch(() => {
+        spotifySessionsTableReady = null;
+        return false;
+      });
+  }
+  return spotifySessionsTableReady;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const fwdProto = (req.headers['x-forwarded-proto'] as string | undefined) || '';
+  if (fwdProto.split(',')[0].trim().toLowerCase() === 'https') return true;
+  if (req.secure) return true;
+  return getBaseAppUrl(req).startsWith('https://');
+}
+
+function formatCookie(
+  name: string,
+  value: string,
+  opts: { maxAge: number; path: string; secure: boolean }
+): string {
+  const parts = [`${name}=${value}`, 'HttpOnly', `Path=${opts.path}`, `Max-Age=${opts.maxAge}`];
+  if (opts.secure) {
+    parts.push('Secure', 'SameSite=None');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
 
 function getBaseAppUrl(req: Request): string {
   const envUrl = process.env.APP_URL?.trim();
@@ -93,32 +158,39 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const value = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(value);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(value);
+    } catch {
+      out[key] = value;
+    }
   }
   return out;
 }
 
 function extractSessionId(req: Request): string | null {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (/^[a-f0-9]{64}$/.test(token)) {
-      return token;
-    }
-  }
   const cookies = parseCookies(req.headers.cookie);
-  const sid = cookies.bitdepth_spotify_sid;
+  const sid = cookies[SESSION_COOKIE_NAME];
   if (sid && /^[a-f0-9]{64}$/.test(sid)) {
     return sid;
   }
   return null;
 }
 
+function setBoundedSession(sid: string, session: SpotifySession): void {
+  while (spotifySessions.size >= MAX_SPOTIFY_SESSIONS) {
+    const oldestKey = spotifySessions.keys().next().value;
+    if (!oldestKey) break;
+    spotifySessions.delete(oldestKey);
+  }
+  spotifySessions.set(sid, session);
+}
+
 async function getValidSpotifySession(req: Request): Promise<{ sid: string; session: SpotifySession } | null> {
   const sid = extractSessionId(req);
   if (!sid) return null;
   let session = spotifySessions.get(sid);
-  if (!session) {
+  if (!session && (await ensureSpotifySessionsTable())) {
     try {
       const rows = await db
         .select()
@@ -138,7 +210,7 @@ async function getValidSpotifySession(req: Request): Promise<{ sid: string; sess
             imageUrl: row.imageUrl,
           },
         };
-        spotifySessions.set(sid, session);
+        setBoundedSession(sid, session);
       }
     } catch {
       // ignore db error
@@ -178,32 +250,34 @@ async function getValidSpotifySession(req: Request): Promise<{ sid: string; sess
           if (refreshed.refresh_token) {
             session.refreshToken = refreshed.refresh_token;
           }
-          spotifySessions.set(sid, session);
-          try {
-            await db
-              .insert(spotifySessionsTable)
-              .values({
-                id: sid,
-                accessToken: session.accessToken,
-                refreshToken: session.refreshToken,
-                expiresAt: String(session.expiresAt),
-                userId: session.user.id,
-                displayName: session.user.displayName,
-                product: session.user.product,
-                imageUrl: session.user.imageUrl,
-                updatedAt: new Date(),
-              })
-              .onConflictDoUpdate({
-                target: spotifySessionsTable.id,
-                set: {
+          setBoundedSession(sid, session);
+          if (await ensureSpotifySessionsTable()) {
+            try {
+              await db
+                .insert(spotifySessionsTable)
+                .values({
+                  id: sid,
                   accessToken: session.accessToken,
                   refreshToken: session.refreshToken,
                   expiresAt: String(session.expiresAt),
+                  userId: session.user.id,
+                  displayName: session.user.displayName,
+                  product: session.user.product,
+                  imageUrl: session.user.imageUrl,
                   updatedAt: new Date(),
-                },
-              });
-          } catch {
-            // ignore
+                })
+                .onConflictDoUpdate({
+                  target: spotifySessionsTable.id,
+                  set: {
+                    accessToken: session.accessToken,
+                    refreshToken: session.refreshToken,
+                    expiresAt: String(session.expiresAt),
+                    updatedAt: new Date(),
+                  },
+                });
+            } catch {
+              // ignore
+            }
           }
         }
       } catch {
@@ -319,8 +393,29 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const state = crypto.randomBytes(24).toString('hex');
-    oauthStates.set(state, { createdAt: Date.now(), redirectUri });
+    while (oauthStates.size >= MAX_OAUTH_STATES) {
+      const oldestKey = oauthStates.keys().next().value;
+      if (!oldestKey) break;
+      oauthStates.delete(oldestKey);
+    }
+
+    const state = crypto.randomBytes(32).toString('hex');
+    const nonce = crypto.randomBytes(32).toString('hex');
+    oauthStates.set(state, {
+      createdAt: Date.now(),
+      redirectUri,
+      nonceHash: sha256Hex(nonce),
+    });
+
+    const secureCookie = isHttpsRequest(req);
+    res.setHeader(
+      'Set-Cookie',
+      formatCookie(STATE_COOKIE_NAME, nonce, {
+        maxAge: 600,
+        path: '/auth/spotify/callback',
+        secure: secureCookie,
+      })
+    );
 
     const params = new URLSearchParams({
       client_id: secrets.spotifyClientId,
@@ -342,9 +437,22 @@ async function startServer(): Promise<void> {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const secureCookie = isHttpsRequest(req);
+    const cookiesToSet: string[] = [
+      formatCookie(STATE_COOKIE_NAME, '', {
+        maxAge: 0,
+        path: '/auth/spotify/callback',
+        secure: secureCookie,
+      }),
+    ];
 
-    const sendPopupResult = (payload: { type: string; sessionToken?: string; error?: string }) => {
+    const sendPopupResult = (
+      payload: { type: string; error?: string },
+      statusCode = 200
+    ) => {
       const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+      res.setHeader('Set-Cookie', cookiesToSet);
+      res.status(statusCode);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.send(`<!doctype html>
 <html lang="en">
@@ -355,7 +463,7 @@ async function startServer(): Promise<void> {
       (function() {
         var data = ${safeJson};
         if (window.opener) {
-          window.opener.postMessage(data, '*');
+          window.opener.postMessage(data, window.location.origin);
           window.close();
         } else {
           window.location.href = '/';
@@ -367,20 +475,47 @@ async function startServer(): Promise<void> {
     };
 
     if (oauthError) {
-      sendPopupResult({ type: 'SPOTIFY_AUTH_ERROR', error: 'Spotify authorization was cancelled.' });
+      sendPopupResult(
+        { type: 'SPOTIFY_AUTH_ERROR', error: 'Spotify authorization was cancelled.' },
+        400
+      );
       return;
     }
 
     const storedState = oauthStates.get(state);
-    if (!code || !state || !storedState) {
-      sendPopupResult({ type: 'SPOTIFY_AUTH_ERROR', error: 'Invalid or expired authorization session.' });
+    if (state) oauthStates.delete(state);
+
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[STATE_COOKIE_NAME];
+    let nonceMatches = false;
+    if (storedState && cookieNonce) {
+      const expectedBuf = Buffer.from(storedState.nonceHash, 'utf8');
+      const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+      nonceMatches =
+        expectedBuf.length === actualBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, actualBuf);
+    }
+
+    if (
+      !code ||
+      !state ||
+      !storedState ||
+      Date.now() - storedState.createdAt > 10 * 60_000 ||
+      !nonceMatches
+    ) {
+      sendPopupResult(
+        { type: 'SPOTIFY_AUTH_ERROR', error: 'Invalid or expired authorization session. Please try signing in again.' },
+        400
+      );
       return;
     }
-    oauthStates.delete(state);
 
     const secrets = await getReadOnlyServiceSecrets();
     if (!secrets.spotifyClientId || !secrets.spotifyClientSecret) {
-      sendPopupResult({ type: 'SPOTIFY_AUTH_ERROR', error: 'Spotify credentials are missing on the server.' });
+      sendPopupResult(
+        { type: 'SPOTIFY_AUTH_ERROR', error: 'Spotify credentials are missing on the server.' },
+        500
+      );
       return;
     }
 
@@ -403,10 +538,15 @@ async function startServer(): Promise<void> {
       });
 
       if (!tokenRes.ok) {
-        sendPopupResult({
-          type: 'SPOTIFY_AUTH_ERROR',
-          error: 'Could not exchange Spotify authorization code. Verify your redirect URI.',
-        });
+        const errBody = await tokenRes.text().catch(() => '');
+        console.error('Spotify token exchange failed:', tokenRes.status, errBody);
+        sendPopupResult(
+          {
+            type: 'SPOTIFY_AUTH_ERROR',
+            error: 'Could not exchange Spotify authorization code. Verify your redirect URI and Client Secret.',
+          },
+          400
+        );
         return;
       }
 
@@ -442,6 +582,8 @@ async function startServer(): Promise<void> {
           product: meJson.product || 'premium',
           imageUrl: isSafeHttpsUrl(meJson.images?.[0]?.url) ? meJson.images![0].url! : null,
         };
+      } else {
+        console.error('Spotify /v1/me failed:', meRes.status);
       }
 
       const sessionId = crypto.randomBytes(32).toString('hex');
@@ -451,42 +593,50 @@ async function startServer(): Promise<void> {
         expiresAt: Date.now() + tokenData.expires_in * 1000,
         user,
       };
-      spotifySessions.set(sessionId, newSession);
-      try {
-        await db
-          .insert(spotifySessionsTable)
-          .values({
-            id: sessionId,
-            accessToken: newSession.accessToken,
-            refreshToken: newSession.refreshToken,
-            expiresAt: String(newSession.expiresAt),
-            userId: user.id,
-            displayName: user.displayName,
-            product: user.product,
-            imageUrl: user.imageUrl,
-            updatedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: spotifySessionsTable.id,
-            set: {
+      setBoundedSession(sessionId, newSession);
+      if (await ensureSpotifySessionsTable()) {
+        try {
+          await db
+            .insert(spotifySessionsTable)
+            .values({
+              id: sessionId,
               accessToken: newSession.accessToken,
               refreshToken: newSession.refreshToken,
               expiresAt: String(newSession.expiresAt),
+              userId: user.id,
+              displayName: user.displayName,
+              product: user.product,
+              imageUrl: user.imageUrl,
               updatedAt: new Date(),
-            },
-          });
-      } catch {
-        // ignore db error
+            })
+            .onConflictDoUpdate({
+              target: spotifySessionsTable.id,
+              set: {
+                accessToken: newSession.accessToken,
+                refreshToken: newSession.refreshToken,
+                expiresAt: String(newSession.expiresAt),
+                updatedAt: new Date(),
+              },
+            });
+        } catch {
+          // ignore db error
+        }
       }
 
-
-      res.setHeader(
-        'Set-Cookie',
-        `bitdepth_spotify_sid=${sessionId}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=2592000`
+      cookiesToSet.push(
+        formatCookie(SESSION_COOKIE_NAME, sessionId, {
+          maxAge: 2592000,
+          path: '/',
+          secure: secureCookie,
+        })
       );
-      sendPopupResult({ type: 'SPOTIFY_AUTH_SUCCESS', sessionToken: sessionId });
-    } catch {
-      sendPopupResult({ type: 'SPOTIFY_AUTH_ERROR', error: 'Unexpected error connecting to Spotify.' });
+      sendPopupResult({ type: 'SPOTIFY_AUTH_SUCCESS' });
+    } catch (err) {
+      console.error('Spotify OAuth callback error:', err);
+      sendPopupResult(
+        { type: 'SPOTIFY_AUTH_ERROR', error: 'Unexpected error connecting to Spotify.' },
+        500
+      );
     }
   };
 
@@ -518,7 +668,11 @@ async function startServer(): Promise<void> {
       });
 
       if (!spRes.ok) {
-        res.status(spRes.status).json({ error: 'Failed to load Spotify playlists.' });
+        const msg =
+          spRes.status === 403
+            ? 'Spotify returned 403 Forbidden. Make sure your Spotify email is added under User Management in your Spotify Developer Dashboard.'
+            : 'Failed to load Spotify playlists.';
+        res.status(spRes.status).json({ error: msg });
         return;
       }
 
@@ -1411,20 +1565,23 @@ async function startServer(): Promise<void> {
   const BITDEPTH_CRATE_PLAYLIST_NAME = 'Bitdepth Vinyl Crate';
 
   function verifySameOriginMutation(req: Request): boolean {
-    if (req.headers.authorization?.startsWith('Bearer ')) return true;
     const origin = req.headers.origin;
-    if (!origin) return true;
+    if (!origin) return false;
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      const expectedHost = (
-        (req.headers['x-forwarded-host'] as string) ||
-        req.get('host') ||
-        ''
-      )
+      const incomingOrigin = new URL(origin).origin.toLowerCase();
+      const expectedOrigin = new URL(getBaseAppUrl(req)).origin.toLowerCase();
+      if (incomingOrigin === expectedOrigin) return true;
+      const proto = ((req.headers['x-forwarded-proto'] as string) || req.protocol || 'http')
         .split(',')[0]
-        .trim()
-        .toLowerCase();
-      return Boolean(expectedHost && originHost === expectedHost);
+        .trim();
+      const host = ((req.headers['x-forwarded-host'] as string) || req.get('host') || '')
+        .split(',')[0]
+        .trim();
+      if (host) {
+        const reqOrigin = new URL(`${proto}://${host}`).origin.toLowerCase();
+        if (incomingOrigin === reqOrigin) return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -2276,6 +2433,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/play', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const active = await getValidSpotifySession(req);
     if (!active) {
       res.status(401).json({ error: 'Not connected to Spotify.' });
@@ -2357,6 +2518,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/pause', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const active = await getValidSpotifySession(req);
     if (!active) {
       res.status(401).json({ error: 'Not connected to Spotify.' });
@@ -2372,6 +2537,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/resume', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const active = await getValidSpotifySession(req);
     if (!active) {
       res.status(401).json({ error: 'Not connected to Spotify.' });
@@ -2387,6 +2556,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/seek', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const active = await getValidSpotifySession(req);
     if (!active) {
       res.status(401).json({ error: 'Not connected to Spotify.' });
@@ -2406,6 +2579,10 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/volume', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const active = await getValidSpotifySession(req);
     if (!active) {
       res.status(401).json({ error: 'Not connected to Spotify.' });
@@ -2425,18 +2602,28 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/disconnect', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
     const sid = extractSessionId(req);
     if (sid) {
       spotifySessions.delete(sid);
-      try {
-        await db.delete(spotifySessionsTable).where(eq(spotifySessionsTable.id, sid));
-      } catch {
-        // ignore
+      if (await ensureSpotifySessionsTable()) {
+        try {
+          await db.delete(spotifySessionsTable).where(eq(spotifySessionsTable.id, sid));
+        } catch {
+          // ignore
+        }
       }
     }
     res.setHeader(
       'Set-Cookie',
-      'bitdepth_spotify_sid=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
+      formatCookie(SESSION_COOKIE_NAME, '', {
+        maxAge: 0,
+        path: '/',
+        secure: isHttpsRequest(req),
+      })
     );
     res.json({ ok: true });
   });

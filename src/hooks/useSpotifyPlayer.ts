@@ -81,7 +81,6 @@ function mapRawTracks(rawTracks: RawTrackResponse[]): TrackItem[] {
 export function useSpotifyPlayer(
   onLiveStateChange?: (state: SpotifyLivePlaybackState) => void
 ) {
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [status, setStatus] = useState<SpotifyStatus | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
   const [savedAlbums, setSavedAlbums] = useState<SavedCrateAlbum[]>([]);
@@ -100,18 +99,19 @@ export function useSpotifyPlayer(
 
   const sdkPlayerRef = useRef<SpotifySdkPlayer | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const tokenRef = useRef<string | null>(null);
+  const popupRef = useRef<Window | null>(null);
+  const popupPollRef = useRef<number | null>(null);
   const onLiveStateRef = useRef(onLiveStateChange);
-  tokenRef.current = sessionToken;
   onLiveStateRef.current = onLiveStateChange;
 
-  const authHeaders = useCallback((): HeadersInit => {
-    const headers: Record<string, string> = {};
-    if (tokenRef.current) {
-      headers.Authorization = `Bearer ${tokenRef.current}`;
+  const stopPopupPolling = useCallback(() => {
+    if (popupPollRef.current !== null) {
+      window.clearInterval(popupPollRef.current);
+      popupPollRef.current = null;
     }
-    return headers;
   }, []);
+
+  const authHeaders = useCallback((): HeadersInit => ({}), []);
 
   const refreshDevices = useCallback(async () => {
     try {
@@ -136,7 +136,8 @@ export function useSpotifyPlayer(
         credentials: 'include',
       });
       if (!res.ok) {
-        throw new Error('Could not load Spotify playlists.');
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || 'Could not load Spotify playlists.');
       }
       const data = (await res.json()) as {
         playlists: Array<{
@@ -219,21 +220,23 @@ export function useSpotifyPlayer(
     void refreshStatus();
   }, [refreshStatus]);
 
-  // Listen for OAuth popup completion via postMessage
+  // Listen for OAuth popup completion via same-origin postMessage (works on Render, custom domains, and AI Studio)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      if (event.origin !== window.location.origin) {
+        return;
+      }
+      if (popupRef.current && event.source !== popupRef.current) {
         return;
       }
       if (event.data?.type === 'SPOTIFY_AUTH_SUCCESS') {
-        if (typeof event.data.sessionToken === 'string') {
-          tokenRef.current = event.data.sessionToken;
-          setSessionToken(event.data.sessionToken);
-        }
+        stopPopupPolling();
+        popupRef.current = null;
         setError(null);
         void refreshStatus();
       } else if (event.data?.type === 'SPOTIFY_AUTH_ERROR') {
+        stopPopupPolling();
+        popupRef.current = null;
         setError(
           typeof event.data.error === 'string'
             ? event.data.error
@@ -243,8 +246,11 @@ export function useSpotifyPlayer(
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [refreshStatus]);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPopupPolling();
+    };
+  }, [refreshStatus, stopPopupPolling]);
 
   // Always initialize Spotify Web Playback SDK whenever connected (works with 2026 /me changes!)
   useEffect(() => {
@@ -353,6 +359,10 @@ export function useSpotifyPlayer(
     setError(null);
     try {
       const res = await fetch('/api/spotify/auth-url', { credentials: 'include' });
+      if (!res.ok) {
+        setError('Unable to reach the server to start Spotify sign-in.');
+        return;
+      }
       const data = (await res.json()) as {
         configured: boolean;
         url?: string;
@@ -361,7 +371,8 @@ export function useSpotifyPlayer(
 
       if (!data.configured || !data.url) {
         setError(
-          'Spotify OAuth Client ID and Client Secret are needed on the server before the Spotify popup can open.'
+          data.message ||
+            'Spotify OAuth Client ID and Client Secret are needed on the server before the Spotify popup can open.'
         );
         return;
       }
@@ -369,11 +380,21 @@ export function useSpotifyPlayer(
       const popup = window.open(data.url, 'bitdepth_spotify_oauth', 'width=540,height=680');
       if (!popup) {
         setError('Please allow popups for this site so Spotify sign-in can open.');
+        return;
       }
+
+      popupRef.current = popup;
+      stopPopupPolling();
+      popupPollRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        stopPopupPolling();
+        popupRef.current = null;
+        void refreshStatus();
+      }, 500);
     } catch {
       setError('Unable to start Spotify sign-in right now.');
     }
-  }, []);
+  }, [refreshStatus, stopPopupPolling]);
 
   const disconnect = useCallback(async () => {
     if (sdkPlayerRef.current) {
@@ -389,8 +410,6 @@ export function useSpotifyPlayer(
       headers: authHeaders(),
       credentials: 'include',
     }).catch(() => {});
-    tokenRef.current = null;
-    setSessionToken(null);
     setSdkDeviceId(null);
     setSelectedDeviceId(null);
     setSdkReady(false);
