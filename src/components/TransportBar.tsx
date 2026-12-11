@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { TrackItem } from '../types/bitdepth';
 import {
@@ -9,24 +8,18 @@ import {
   PixelPrevGlyph,
   PixelQueueGlyph,
   PixelSlider,
-  PixelSpeakerGlyph,
-  PixelVerticalSlider,
 } from './PixelUi';
 
 interface TransportBarProps {
   track: TrackItem | null;
   isPlaying: boolean;
   progressMs: number;
-  musicVolume: number;
-  musicMuted: boolean;
   queueCount?: number;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
   onEject?: () => void;
   onSeek: (ms: number) => void;
-  onChangeVolume: (v: number) => void;
-  onToggleMusicMute: () => void;
   onOpenVinylCrate: () => void;
   onOpenQueue: () => void;
 }
@@ -41,56 +34,26 @@ function formatMs(ms: number): string {
 /**
  * Split 16-bit Media HUD:
  * 1. Top-center: Slightly transparent Now Playing ("NOW PLAYING: <SONG>") + Progress Bar.
- * 2. Bottom-center: Three separate containerized 16-bit square buttons (Prev · Play/Pause · Skip).
- * 3. Bottom-right: Queue button + Volume button with pop-up vertical 16-bit slider.
+ * 2. Bottom-center: Separate containerized 16-bit square buttons (Eject · Prev · Play/Pause · Skip · Queue).
  */
 export function TransportBar({
   track,
   isPlaying,
   progressMs,
-  musicVolume,
-  musicMuted,
   queueCount = 0,
   onTogglePlay,
   onPrev,
   onNext,
   onEject,
   onSeek,
-  onChangeVolume,
-  onToggleMusicMute,
   onOpenVinylCrate,
   onOpenQueue,
 }: TransportBarProps) {
-  const [volumeOpen, setVolumeOpen] = useState(false);
-  const volumeWrapRef = useRef<HTMLDivElement | null>(null);
-
   const durationMs = track?.durationMs ?? 180_000;
   const clampedProgress = Math.min(progressMs, durationMs);
   const songName = track ? track.title : 'NO RECORD ON PLATTER';
   const fullNowPlayingText = `NOW PLAYING: ${songName}`;
   const marqueeDurationSec = Math.max(14, Math.round(fullNowPlayingText.length * 0.48));
-  const effectiveVolume = musicMuted ? 0 : musicVolume;
-
-  // Close the bottom-right vertical volume popup when clicking outside or pressing Escape
-  useEffect(() => {
-    if (!volumeOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (volumeWrapRef.current && !volumeWrapRef.current.contains(e.target as Node)) {
-        setVolumeOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setVolumeOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [volumeOpen]);
 
   return (
     <>
@@ -99,7 +62,7 @@ export function TransportBar({
         role="region"
         aria-label="Now playing and track progress"
         onClick={(e) => e.stopPropagation()}
-        className="fixed top-[68px] md:top-4 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,540px)] md:w-[min(calc(100vw-380px),600px)] select-none"
+        className="fixed top-[68px] md:top-4 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,540px)] md:w-[min(calc(100vw-480px),560px)] select-none"
       >
         <div className="pixel-bar-translucent px-3 sm:px-4 py-2 flex items-center gap-2.5 sm:gap-3.5">
           {/* NOW PLAYING: SONG (clickable to open Vinyl Crate / Spotify, slow seamless marquee) */}
@@ -237,64 +200,6 @@ export function TransportBar({
             </span>
           )}
         </button>
-      </div>
-
-      {/* 3. Bottom-Right Volume Button with Pop-Up Vertical 16-Bit Slider */}
-      <div
-        role="region"
-        aria-label="Volume control"
-        onClick={(e) => e.stopPropagation()}
-        className="fixed bottom-5 right-4 z-30 flex items-center gap-3 select-none"
-      >
-        <div ref={volumeWrapRef} className="relative">
-          {volumeOpen && (
-            <div
-              role="dialog"
-              aria-label="Music volume slider"
-              className="pixel-panel absolute bottom-[calc(100%+14px)] right-0 w-12 py-3 px-2 flex flex-col items-center gap-2.5"
-            >
-              <span className="font-pixel text-[9px] font-bold text-[#5C2A11] tabular-nums leading-none">
-                {Math.round(effectiveVolume * 100)}%
-              </span>
-
-              <PixelVerticalSlider
-                value={effectiveVolume}
-                min={0}
-                max={1}
-                step={0.01}
-                height={124}
-                onChange={onChangeVolume}
-                ariaLabel="Music volume"
-              />
-
-              <button
-                type="button"
-                onClick={onToggleMusicMute}
-                title={musicMuted || musicVolume === 0 ? 'Unmute music' : 'Mute music'}
-                aria-label={musicMuted || musicVolume === 0 ? 'Unmute music' : 'Mute music'}
-                className="w-7 h-7 flex items-center justify-center cursor-pointer hover:bg-[#FFF2E0] active:translate-y-0.5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
-                style={{
-                  backgroundColor: musicMuted || musicVolume === 0 ? '#F3B25B' : '#F6CFA2',
-                  border: '2px solid #5C2A11',
-                }}
-              >
-                <PixelSpeakerGlyph muted={musicMuted || musicVolume === 0} />
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            data-active={volumeOpen}
-            onClick={() => setVolumeOpen((open) => !open)}
-            title={`Volume: ${Math.round(effectiveVolume * 100)}%`}
-            aria-label="Toggle volume slider"
-            aria-expanded={volumeOpen}
-            className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
-          >
-            <PixelSpeakerGlyph muted={musicMuted || musicVolume === 0} />
-          </button>
-        </div>
       </div>
     </>
   );

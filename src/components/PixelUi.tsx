@@ -755,13 +755,19 @@ export function PixelSearchGlyph() {
 }
 
 /**
- * 16-bit Pixel Heart glyph for Liked Songs.
+ * 16-bit Pixel Heart glyph for Liked Songs (supports filled & outline states).
  */
-export function PixelHeartGlyph() {
+export function PixelHeartGlyph({
+  filled = true,
+  size = 16,
+}: {
+  filled?: boolean;
+  size?: number;
+}) {
   return (
     <svg
-      width="16"
-      height="16"
+      width={size}
+      height={size}
       viewBox="0 0 12 12"
       shapeRendering="crispEdges"
       className="pixel-art shrink-0"
@@ -773,13 +779,51 @@ export function PixelHeartGlyph() {
       <rect x="2" y="6" width="8" height="2" fill="#36180A" />
       <rect x="4" y="8" width="4" height="2" fill="#36180A" />
       <rect x="5" y="10" width="2" height="1" fill="#36180A" />
-      {/* Warm terracotta heart fill */}
-      <rect x="2" y="3" width="3" height="2" fill="#D4573B" />
-      <rect x="7" y="3" width="3" height="2" fill="#D4573B" />
-      <rect x="2" y="4" width="8" height="2" fill="#D4573B" />
-      <rect x="3" y="6" width="6" height="2" fill="#D4573B" />
-      <rect x="5" y="8" width="2" height="2" fill="#D4573B" />
-      <rect x="3" y="3" width="1" height="1" fill="#FFD79A" />
+      {/* Heart interior: vibrant crimson-terracotta when liked, warm cream when unliked */}
+      <rect x="2" y="3" width="3" height="2" fill={filled ? '#D94B38' : '#FFF2E0'} />
+      <rect x="7" y="3" width="3" height="2" fill={filled ? '#D94B38' : '#FFF2E0'} />
+      <rect x="2" y="4" width="8" height="2" fill={filled ? '#D94B38' : '#FFF2E0'} />
+      <rect x="3" y="6" width="6" height="2" fill={filled ? '#C43A2A' : '#F3D2AB'} />
+      <rect x="5" y="8" width="2" height="2" fill={filled ? '#A82F22' : '#E3B98C'} />
+      {filled && <rect x="3" y="3" width="1" height="1" fill="#FFD79A" />}
+    </svg>
+  );
+}
+
+/**
+ * 16-bit Pixel Wooden Vinyl Crate glyph for saving/opening the Bitdepth Vinyl Crate.
+ */
+export function PixelCrateGlyph({
+  saved = false,
+  size = 20,
+}: {
+  saved?: boolean;
+  size?: number;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      shapeRendering="crispEdges"
+      className="pixel-art shrink-0"
+      aria-hidden="true"
+    >
+      {/* Upright colorful LP sleeves sticking out of the crate */}
+      <rect x="2" y="2" width="4" height="5" fill="#2A1207" />
+      <rect x="3" y="3" width="2" height="4" fill="#5A9AD6" />
+      <rect x="6" y="1" width="4" height="6" fill="#2A1207" />
+      <rect x="7" y="2" width="2" height="5" fill={saved ? '#6CC48E' : '#E87D3E'} />
+      <rect x="10" y="2" width="4" height="5" fill="#2A1207" />
+      <rect x="11" y="3" width="2" height="4" fill="#F3B25B" />
+      {/* Slatted wooden crate body */}
+      <rect x="1" y="6" width="14" height="9" fill="#2A1207" />
+      <rect x="2" y="7" width="12" height="2" fill="#C4773D" />
+      <rect x="2" y="10" width="12" height="2" fill="#9B5628" />
+      <rect x="2" y="13" width="12" height="1" fill="#7C3C18" />
+      {/* Brass nails */}
+      <rect x="3" y="7" width="1" height="1" fill="#F6C878" />
+      <rect x="12" y="7" width="1" height="1" fill="#F6C878" />
     </svg>
   );
 }

@@ -1,4 +1,5 @@
 import type { TrackItem } from '../types/bitdepth';
+import { masterAudioBus } from './masterAudioBus';
 
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -19,26 +20,23 @@ class LofiSynthEngine {
   private onTrackEndCallback: (() => void) | null = null;
 
   private ensureContext(): AudioContext {
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.warmthFilter = this.ctx.createBiquadFilter();
+    const ctx = masterAudioBus.ensureContext();
+    if (!this.ctx || this.ctx !== ctx) {
+      this.ctx = ctx;
+
+      this.warmthFilter = ctx.createBiquadFilter();
       this.warmthFilter.type = 'lowpass';
-      this.warmthFilter.frequency.value = 1400;
+      this.warmthFilter.frequency.value = 3200;
       this.warmthFilter.Q.value = 0.6;
 
-      this.masterGain = this.ctx.createGain();
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.volume;
 
+      // Feed built-in lo-fi music directly into the unified app MasterAudioBus
       this.warmthFilter.connect(this.masterGain);
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(masterAudioBus.getInputNode());
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
-    }
-    return this.ctx;
+    return ctx;
   }
 
   public setCallbacks(onBeat: () => void, onTrackEnd: () => void): void {
@@ -51,16 +49,6 @@ class LofiSynthEngine {
     if (this.ctx && this.masterGain) {
       this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.05);
     }
-  }
-
-  public setAmpWarmthBoost(boosted: boolean): void {
-    if (!this.ctx || !this.warmthFilter) return;
-    const baseHz = this.currentTrack?.lofiPreset?.warmthHz ?? 1400;
-    this.warmthFilter.frequency.setTargetAtTime(
-      boosted ? baseHz * 1.35 : baseHz,
-      this.ctx.currentTime,
-      0.15
-    );
   }
 
   public getProgressMs(): number {
@@ -89,7 +77,12 @@ class LofiSynthEngine {
 
     const preset = track.lofiPreset;
     if (preset && this.warmthFilter) {
-      this.warmthFilter.frequency.setTargetAtTime(preset.warmthHz, ctx.currentTime, 0.1);
+      // Keep headroom open so the master 5-band EQ can shape treble/air cleanly
+      this.warmthFilter.frequency.setTargetAtTime(
+        Math.min(14000, preset.warmthHz * 2.2),
+        ctx.currentTime,
+        0.1
+      );
     }
 
     this.isPlaying = true;
@@ -159,30 +152,24 @@ class LofiSynthEngine {
     const now = this.ctx.currentTime;
     const beatSec = 60 / preset.bpm;
 
-    // 1. Warm Rhodes chord every 8 eighth-notes (1 bar)
     if (step % 8 === 0) {
       const chordIdx = Math.floor(step / 8) % preset.chords.length;
       const chord = preset.chords[chordIdx];
       chord.forEach((midi, i) => {
         this.playRhodesNote(midi, now + i * 0.022, beatSec * 3.7, 0.068);
       });
-      // Warm deep bass root
       this.playBassNote(chord[0] - 12, now, beatSec * 3.4, 0.16);
     } else if (step % 8 === 5) {
-      // Gentle syncopated bass walk
       const chordIdx = Math.floor(step / 8) % preset.chords.length;
       const chord = preset.chords[chordIdx];
       this.playBassNote(chord[0] - 5, now, beatSec * 1.1, 0.11);
     }
 
-    // 2. 16-bit cozy chime/electric melody
     const melodyNote = preset.melodyPattern[step % preset.melodyPattern.length];
     if (melodyNote !== null && melodyNote !== undefined) {
-      const octaveJitter = step >= 16 && step % 4 === 0 ? 0 : 0;
-      this.playMelodyNote(melodyNote + octaveJitter, now, beatSec * 0.9, 0.055);
+      this.playMelodyNote(melodyNote, now, beatSec * 0.9, 0.055);
     }
 
-    // 3. Dusty lo-fi drums
     const d = preset.drumIntensity;
     if (d > 0.05) {
       const barStep = step % 8;
@@ -207,7 +194,6 @@ class LofiSynthEngine {
     const freq = midiToFreq(midi);
     osc1.type = 'triangle';
     osc1.frequency.setValueAtTime(freq, start);
-    // Slight warm analog detune
     osc2.type = 'sine';
     osc2.frequency.setValueAtTime(freq * 1.0025, start);
 
@@ -230,7 +216,6 @@ class LofiSynthEngine {
     if (!this.ctx || !this.warmthFilter) return;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    // Subtle SNES 16-bit pulse-triangle character softened by the warmth lowpass
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(midiToFreq(midi), start);
 

@@ -29,6 +29,8 @@ const SPOTIFY_SCOPES = [
   'user-read-recently-played',
   'playlist-read-private',
   'playlist-read-collaborative',
+  'playlist-modify-private',
+  'playlist-modify-public',
 ].join(' ');
 
 interface SpotifyUserProfile {
@@ -50,13 +52,19 @@ interface OAuthStateEntry {
   redirectUri: string;
 }
 
+type ApodVideoKind = 'youtube' | 'vimeo' | 'direct' | 'external';
+
 interface ApodEntry {
   date: string;
   title: string;
   explanation: string;
   url: string;
+  embedUrl?: string;
+  externalUrl?: string;
+  thumbnailUrl?: string;
   hdurl?: string;
-  media_type: 'image' | 'video';
+  media_type: 'image' | 'video' | 'other';
+  videoKind?: ApodVideoKind;
   copyright?: string;
   source: 'nasa-live' | 'archive-fallback';
 }
@@ -1337,9 +1345,10 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // --- Spotify User Library Saved Albums Crate (Save / List / Remove) ---
+  // --- Dedicated "Bitdepth Vinyl Crate" Spotify Playlist (Create Once + Save Whole Albums) ---
 
   const SPOTIFY_ID_RE = /^[a-zA-Z0-9]{10,40}$/;
+  const BITDEPTH_CRATE_PLAYLIST_NAME = 'Bitdepth Vinyl Crate';
 
   function verifySameOriginMutation(req: Request): boolean {
     if (req.headers.authorization?.startsWith('Bearer ')) return true;
@@ -1361,6 +1370,281 @@ async function startServer(): Promise<void> {
     }
   }
 
+  interface CratePlaylistInfo {
+    id: string;
+    name: string;
+    url: string | null;
+  }
+
+  async function findBitdepthCratePlaylist(
+    accessToken: string,
+    userId: string
+  ): Promise<CratePlaylistInfo | null> {
+    const targetLower = BITDEPTH_CRATE_PLAYLIST_NAME.toLowerCase();
+    let fallbackMatch: CratePlaylistInfo | null = null;
+
+    // Scan up to 200 user playlists (4 pages x 50) so we never create a duplicate
+    for (let offset = 0; offset < 200; offset += 50) {
+      const res = await fetch(
+        `https://api.spotify.com/v1/me/playlists?limit=50&offset=${offset}`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+      if (!res.ok) break;
+      const data = (await res.json()) as {
+        items?: Array<{
+          id?: string;
+          name?: string;
+          owner?: { id?: string };
+          external_urls?: { spotify?: string };
+        } | null>;
+        next?: string | null;
+      };
+
+      for (const pl of data.items || []) {
+        if (!pl?.id || !SPOTIFY_ID_RE.test(pl.id)) continue;
+        if ((pl.name || '').trim().toLowerCase() !== targetLower) continue;
+        const info: CratePlaylistInfo = {
+          id: pl.id,
+          name: pl.name || BITDEPTH_CRATE_PLAYLIST_NAME,
+          url: isSafeHttpsUrl(pl.external_urls?.spotify) ? pl.external_urls!.spotify! : null,
+        };
+        if (pl.owner?.id === userId) {
+          return info;
+        }
+        if (!fallbackMatch) {
+          fallbackMatch = info;
+        }
+      }
+
+      if (!data.next || !(data.items && data.items.length === 50)) {
+        break;
+      }
+    }
+
+    return fallbackMatch;
+  }
+
+  async function findOrCreateBitdepthCratePlaylist(
+    accessToken: string,
+    userId: string
+  ): Promise<
+    | { ok: true; playlist: CratePlaylistInfo; created: boolean }
+    | { ok: false; status: number; error: string; needsReconnect: boolean }
+  > {
+    const existing = await findBitdepthCratePlaylist(accessToken, userId);
+    if (existing) {
+      return { ok: true, playlist: existing, created: false };
+    }
+
+    const createPayload = JSON.stringify({
+      name: BITDEPTH_CRATE_PLAYLIST_NAME,
+      description: 'Full albums collected from the Bitdepth Vinyl Crate.',
+      public: false,
+    });
+
+    // Spotify 2026 primary endpoint: POST /v1/me/playlists (fallback to /v1/users/{id}/playlists)
+    let createRes = await fetch('https://api.spotify.com/v1/me/playlists', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: createPayload,
+    });
+
+    if ((createRes.status === 404 || createRes.status === 405) && userId && userId !== 'spotify-user') {
+      createRes = await fetch(
+        `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: createPayload,
+        }
+      );
+    }
+
+    if (!createRes.ok) {
+      const errText = await createRes.text().catch(() => '');
+      const isScopeErr =
+        createRes.status === 403 ||
+        createRes.status === 401 ||
+        /scope|insufficient/i.test(errText);
+      return {
+        ok: false,
+        status: createRes.status,
+        error: isScopeErr
+          ? 'Reconnect Spotify once to allow creating and updating your Bitdepth Vinyl Crate.'
+          : 'Could not create the Bitdepth Vinyl Crate on Spotify.',
+        needsReconnect: isScopeErr,
+      };
+    }
+
+    const createdData = (await createRes.json()) as {
+      id?: string;
+      name?: string;
+      external_urls?: { spotify?: string };
+    };
+    if (!createdData.id || !SPOTIFY_ID_RE.test(createdData.id)) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Spotify did not return a valid playlist ID for Bitdepth Vinyl Crate.',
+        needsReconnect: false,
+      };
+    }
+
+    return {
+      ok: true,
+      created: true,
+      playlist: {
+        id: createdData.id,
+        name: createdData.name || BITDEPTH_CRATE_PLAYLIST_NAME,
+        url: isSafeHttpsUrl(createdData.external_urls?.spotify)
+          ? createdData.external_urls!.spotify!
+          : null,
+      },
+    };
+  }
+
+  interface PlaylistTrackRow {
+    addedAt: number;
+    uri: string;
+    trackId: string;
+    albumId: string | null;
+    albumName: string;
+    artist: string;
+    coverUrl: string | null;
+    releaseYear: string;
+    totalTracks: number;
+  }
+
+  async function fetchBitdepthCrateEntries(
+    accessToken: string,
+    playlistId: string
+  ): Promise<PlaylistTrackRow[]> {
+    const rows: PlaylistTrackRow[] = [];
+    let useLegacyTracks = false;
+
+    for (let offset = 0; offset < 500; offset += 100) {
+      const segment = useLegacyTracks ? 'tracks' : 'items';
+      let spRes = await fetch(
+        `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/${segment}?limit=100&offset=${offset}&additional_types=track`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+
+      if (spRes.status === 404 && !useLegacyTracks) {
+        useLegacyTracks = true;
+        spRes = await fetch(
+          `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100&offset=${offset}&additional_types=track`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          }
+        );
+      }
+
+      if (!spRes.ok) break;
+
+      const data = (await spRes.json()) as {
+        items?: Array<{
+          added_at?: string;
+          item?: (RawSpotifyTrack & {
+            album?: {
+              id?: string;
+              name?: string;
+              images?: Array<{ url?: string }>;
+              release_date?: string;
+              total_tracks?: number;
+            };
+          }) | null;
+          track?: (RawSpotifyTrack & {
+            album?: {
+              id?: string;
+              name?: string;
+              images?: Array<{ url?: string }>;
+              release_date?: string;
+              total_tracks?: number;
+            };
+          }) | null;
+        }>;
+        next?: string | null;
+      };
+
+      const list = data.items || [];
+      for (const entry of list) {
+        const trk = entry.item || entry.track;
+        if (!trk?.id || !trk?.uri || !trk.uri.startsWith('spotify:track:')) continue;
+        const images = trk.album?.images || [];
+        const preferredImg = images[1]?.url || images[0]?.url;
+        const coverUrl = isSafeHttpsUrl(preferredImg)
+          ? preferredImg
+          : isSafeHttpsUrl(images[0]?.url)
+            ? images[0]!.url!
+            : null;
+        const albId =
+          typeof trk.album?.id === 'string' && SPOTIFY_ID_RE.test(trk.album.id)
+            ? trk.album.id
+            : null;
+        rows.push({
+          addedAt: entry.added_at ? Date.parse(entry.added_at) || Date.now() : Date.now(),
+          uri: trk.uri,
+          trackId: trk.id,
+          albumId: albId,
+          albumName: (trk.album?.name || trk.name || 'Untitled Album').trim(),
+          artist:
+            (trk.artists || [])
+              .map((a) => a.name)
+              .filter(Boolean)
+              .join(', ') || 'Unknown Artist',
+          coverUrl,
+          releaseYear:
+            typeof trk.album?.release_date === 'string' && trk.album.release_date.length >= 4
+              ? trk.album.release_date.slice(0, 4)
+              : '',
+          totalTracks: typeof trk.album?.total_tracks === 'number' ? trk.album.total_tracks : 0,
+        });
+      }
+
+      if (!data.next || list.length < 100) break;
+    }
+
+    return rows;
+  }
+
+  async function fetchFullAlbumTrackUris(
+    accessToken: string,
+    albumId: string
+  ): Promise<string[]> {
+    const uris: string[] = [];
+    for (let offset = 0; offset < 250; offset += 50) {
+      const res = await fetch(
+        `https://api.spotify.com/v1/albums/${encodeURIComponent(albumId)}/tracks?limit=50&offset=${offset}&market=US`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+      if (!res.ok) break;
+      const data = (await res.json()) as {
+        items?: Array<{ uri?: string }>;
+        next?: string | null;
+      };
+      const items = data.items || [];
+      for (const item of items) {
+        if (item?.uri && /^spotify:track:[a-zA-Z0-9]{10,40}$/.test(item.uri)) {
+          uris.push(item.uri);
+        }
+      }
+      if (!data.next || items.length < 50) break;
+    }
+    return uris;
+  }
+
   app.get('/api/spotify/library/albums', async (req: Request, res: Response) => {
     const active = await getValidSpotifySession(req);
     if (!active) {
@@ -1369,64 +1653,78 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const spRes = await fetch('https://api.spotify.com/v1/me/albums?limit=30', {
-        headers: { Authorization: `Bearer ${active.session.accessToken}` },
-      });
+      const cratePlaylist = await findBitdepthCratePlaylist(
+        active.session.accessToken,
+        active.session.user.id
+      );
 
-      if (!spRes.ok) {
-        const needsReconnect = spRes.status === 403 || spRes.status === 401;
-        res.status(spRes.status).json({
-          error: needsReconnect
-            ? 'Reconnect Spotify to sync your saved albums crate.'
-            : 'Could not load your Spotify saved albums.',
-          needsReconnect,
+      if (!cratePlaylist) {
+        res.json({
+          albums: [],
+          playlistExists: false,
+          playlistId: null,
+          playlistName: BITDEPTH_CRATE_PLAYLIST_NAME,
+          playlistUrl: null,
         });
         return;
       }
 
-      const data = (await spRes.json()) as {
-        items?: Array<{
-          added_at?: string;
-          album?: RawSpotifyAlbumItem | null;
-        }>;
-      };
+      const entries = await fetchBitdepthCrateEntries(
+        active.session.accessToken,
+        cratePlaylist.id
+      );
 
-      const albums = (data.items || [])
-        .map((entry) => {
-          const alb = entry.album;
-          if (!alb?.id || !SPOTIFY_ID_RE.test(alb.id)) return null;
-          const images = alb.images || [];
-          const preferredImg = images[1]?.url || images[0]?.url;
-          const coverUrl = isSafeHttpsUrl(preferredImg)
-            ? preferredImg
-            : isSafeHttpsUrl(images[0]?.url)
-              ? images[0]!.url!
-              : null;
-          return {
-            id: `sp-album-${alb.id}`,
-            albumId: alb.id,
-            trackId: null,
-            title: (alb.name || 'Untitled Album').trim(),
-            artist:
-              (alb.artists || [])
-                .map((a) => a.name)
-                .filter(Boolean)
-                .join(', ') || 'Unknown Artist',
-            coverUrl,
-            releaseYear:
-              typeof alb.release_date === 'string' && alb.release_date.length >= 4
-                ? alb.release_date.slice(0, 4)
-                : '',
-            totalTracks: typeof alb.total_tracks === 'number' ? alb.total_tracks : 0,
+      // Group playlist tracks by album so each saved full album appears as one LP in the crate
+      const albumMap = new Map<
+        string,
+        {
+          id: string;
+          albumId: string | null;
+          trackId: string | null;
+          title: string;
+          artist: string;
+          coverUrl: string | null;
+          releaseYear: string;
+          totalTracks: number;
+          savedToSpotify: boolean;
+          addedAt: number;
+        }
+      >();
+
+      for (const row of entries) {
+        const key = row.albumId
+          ? `alb:${row.albumId}`
+          : `trk:${row.albumName.toLowerCase()}::${row.artist.toLowerCase()}`;
+        const existing = albumMap.get(key);
+        if (!existing) {
+          albumMap.set(key, {
+            id: row.albumId ? `crate-alb-${row.albumId}` : `crate-trk-${row.trackId}`,
+            albumId: row.albumId,
+            trackId: row.albumId ? null : row.trackId,
+            title: row.albumName,
+            artist: row.artist,
+            coverUrl: row.coverUrl,
+            releaseYear: row.releaseYear,
+            totalTracks: row.totalTracks || 1,
             savedToSpotify: true,
-            addedAt: entry.added_at ? Date.parse(entry.added_at) || Date.now() : Date.now(),
-          };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null);
+            addedAt: row.addedAt,
+          });
+        } else if (row.addedAt > existing.addedAt) {
+          existing.addedAt = row.addedAt;
+        }
+      }
 
-      res.json({ albums });
+      const albums = Array.from(albumMap.values()).sort((a, b) => b.addedAt - a.addedAt);
+
+      res.json({
+        albums,
+        playlistExists: true,
+        playlistId: cratePlaylist.id,
+        playlistName: cratePlaylist.name,
+        playlistUrl: cratePlaylist.url,
+      });
     } catch {
-      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
+      res.status(502).json({ error: 'Could not reach Spotify to load Bitdepth Vinyl Crate.' });
     }
   });
 
@@ -1437,7 +1735,7 @@ async function startServer(): Promise<void> {
     }
     const active = await getValidSpotifySession(req);
     if (!active) {
-      res.status(401).json({ error: 'Connect Spotify to save albums to your library.' });
+      res.status(401).json({ error: 'Connect Spotify to save albums to Bitdepth Vinyl Crate.' });
       return;
     }
 
@@ -1460,7 +1758,7 @@ async function startServer(): Promise<void> {
     try {
       let resolvedAlbumId = rawAlbumId;
 
-      // If only a trackId was supplied, resolve its parent album so we save the full album to the user's Spotify library
+      // Resolve parent album ID when saving from a single spinning track so the WHOLE album is saved!
       if (!resolvedAlbumId && rawTrackId) {
         const trackRes = await fetch(
           `https://api.spotify.com/v1/tracks/${encodeURIComponent(rawTrackId)}`,
@@ -1476,82 +1774,102 @@ async function startServer(): Promise<void> {
         }
       }
 
-      if (resolvedAlbumId) {
-        let saveRes = await fetch(
-          `https://api.spotify.com/v1/me/albums?ids=${encodeURIComponent(resolvedAlbumId)}`,
+      // Find existing "Bitdepth Vinyl Crate" playlist or create it once
+      const crateResult = await findOrCreateBitdepthCratePlaylist(
+        active.session.accessToken,
+        active.session.user.id
+      );
+
+      if (!crateResult.ok) {
+        res.status(crateResult.status).json({
+          error: crateResult.error,
+          needsReconnect: crateResult.needsReconnect,
+        });
+        return;
+      }
+
+      const { playlist, created } = crateResult;
+
+      // Gather all track URIs for the whole album (or single track fallback)
+      const albumTrackUris = resolvedAlbumId
+        ? await fetchFullAlbumTrackUris(active.session.accessToken, resolvedAlbumId)
+        : rawTrackId
+          ? [`spotify:track:${rawTrackId}`]
+          : [];
+
+      if (albumTrackUris.length === 0) {
+        res.status(404).json({ error: 'Could not find tracks for this album on Spotify.' });
+        return;
+      }
+
+      // Skip tracks already inside Bitdepth Vinyl Crate so saving the same album twice won't duplicate it
+      const existingEntries = created
+        ? []
+        : await fetchBitdepthCrateEntries(active.session.accessToken, playlist.id);
+      const existingUriSet = new Set(existingEntries.map((row) => row.uri));
+      const urisToAdd = albumTrackUris.filter((uri) => !existingUriSet.has(uri));
+
+      // Add in chunks of 100 (Spotify API max per call) using 2026 /items with /tracks fallback
+      let useLegacyTracks = false;
+      for (let i = 0; i < urisToAdd.length; i += 100) {
+        const batch = urisToAdd.slice(i, i + 100);
+        const endpointSegment = useLegacyTracks ? 'tracks' : 'items';
+        let addRes = await fetch(
+          `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlist.id)}/${endpointSegment}`,
           {
-            method: 'PUT',
+            method: 'POST',
             headers: {
               Authorization: `Bearer ${active.session.accessToken}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ ids: [resolvedAlbumId] }),
+            body: JSON.stringify({ uris: batch }),
           }
         );
 
-        // Support Spotify 2026 unified /v1/me/library endpoint if /v1/me/albums is unavailable
-        if (saveRes.status === 404 || saveRes.status === 410) {
-          const uriParam = encodeURIComponent(`spotify:album:${resolvedAlbumId}`);
-          saveRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
-            method: 'PUT',
-            headers: { Authorization: `Bearer ${active.session.accessToken}` },
-          });
+        if ((addRes.status === 404 || addRes.status === 410) && !useLegacyTracks) {
+          useLegacyTracks = true;
+          addRes = await fetch(
+            `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlist.id)}/tracks`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${active.session.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ uris: batch }),
+            }
+          );
         }
 
-        if (!saveRes.ok && saveRes.status !== 204) {
-          const errText = await saveRes.text().catch(() => '');
+        if (!addRes.ok) {
+          const errText = await addRes.text().catch(() => '');
           const isScopeErr =
-            saveRes.status === 403 ||
-            saveRes.status === 401 ||
+            addRes.status === 403 ||
+            addRes.status === 401 ||
             /scope|insufficient/i.test(errText);
-          res.status(saveRes.status).json({
+          res.status(addRes.status).json({
             error: isScopeErr
-              ? 'Reconnect Spotify once to grant library save permission.'
-              : 'Could not save this album to your Spotify library.',
+              ? 'Reconnect Spotify once to grant permission to save albums into Bitdepth Vinyl Crate.'
+              : 'Could not add this album to Bitdepth Vinyl Crate on Spotify.',
             needsReconnect: isScopeErr,
           });
           return;
         }
-
-        res.json({ saved: true, target: 'album', albumId: resolvedAlbumId });
-        return;
       }
 
-      // Fallback: save track to Liked Songs if no parent album ID was found
-      let trackSaveRes = await fetch(
-        `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(rawTrackId)}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${active.session.accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ ids: [rawTrackId] }),
-        }
-      );
-
-      if (trackSaveRes.status === 404 || trackSaveRes.status === 410) {
-        const uriParam = encodeURIComponent(`spotify:track:${rawTrackId}`);
-        trackSaveRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
-          method: 'PUT',
-          headers: { Authorization: `Bearer ${active.session.accessToken}` },
-        });
-      }
-
-      if (!trackSaveRes.ok && trackSaveRes.status !== 204) {
-        const isScopeErr = trackSaveRes.status === 403 || trackSaveRes.status === 401;
-        res.status(trackSaveRes.status).json({
-          error: isScopeErr
-            ? 'Reconnect Spotify once to grant library save permission.'
-            : 'Could not save this track to your Spotify library.',
-          needsReconnect: isScopeErr,
-        });
-        return;
-      }
-
-      res.json({ saved: true, target: 'track', albumId: null });
+      res.json({
+        saved: true,
+        target: resolvedAlbumId ? 'album' : 'track',
+        albumId: resolvedAlbumId || null,
+        createdPlaylist: created,
+        playlistId: playlist.id,
+        playlistName: playlist.name,
+        playlistUrl: playlist.url,
+        tracksAdded: urisToAdd.length,
+        alreadyPresent: urisToAdd.length === 0,
+      });
     } catch {
-      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
+      res.status(502).json({ error: 'Could not reach Spotify API.' });
     }
   });
 
@@ -1583,62 +1901,275 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      if (rawAlbumId) {
+      const cratePlaylist = await findBitdepthCratePlaylist(
+        active.session.accessToken,
+        active.session.user.id
+      );
+      if (!cratePlaylist) {
+        res.json({ removed: true });
+        return;
+      }
+
+      const entries = await fetchBitdepthCrateEntries(
+        active.session.accessToken,
+        cratePlaylist.id
+      );
+
+      const urisToRemove = Array.from(
+        new Set(
+          entries
+            .filter((row) =>
+              rawAlbumId ? row.albumId === rawAlbumId : row.trackId === rawTrackId
+            )
+            .map((row) => row.uri)
+        )
+      );
+
+      let useLegacyTracks = false;
+      for (let i = 0; i < urisToRemove.length; i += 100) {
+        const batch = urisToRemove.slice(i, i + 100).map((uri) => ({ uri }));
+        const endpointSegment = useLegacyTracks ? 'tracks' : 'items';
         let delRes = await fetch(
-          `https://api.spotify.com/v1/me/albums?ids=${encodeURIComponent(rawAlbumId)}`,
+          `https://api.spotify.com/v1/playlists/${encodeURIComponent(cratePlaylist.id)}/${endpointSegment}`,
           {
             method: 'DELETE',
             headers: {
               Authorization: `Bearer ${active.session.accessToken}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ ids: [rawAlbumId] }),
+            body: JSON.stringify(useLegacyTracks ? { tracks: batch } : { items: batch }),
           }
         );
-        if (delRes.status === 404 || delRes.status === 410) {
-          const uriParam = encodeURIComponent(`spotify:album:${rawAlbumId}`);
-          delRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${active.session.accessToken}` },
-          });
+
+        if ((delRes.status === 404 || delRes.status === 410) && !useLegacyTracks) {
+          useLegacyTracks = true;
+          delRes = await fetch(
+            `https://api.spotify.com/v1/playlists/${encodeURIComponent(cratePlaylist.id)}/tracks`,
+            {
+              method: 'DELETE',
+              headers: {
+                Authorization: `Bearer ${active.session.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ tracks: batch }),
+            }
+          );
         }
+
         if (!delRes.ok && delRes.status !== 204) {
           const isScopeErr = delRes.status === 403 || delRes.status === 401;
           res.status(delRes.status).json({
             error: isScopeErr
-              ? 'Reconnect Spotify to remove albums from your Spotify library.'
-              : 'Could not remove album from Spotify library.',
+              ? 'Reconnect Spotify once to remove albums from Bitdepth Vinyl Crate.'
+              : 'Could not remove album from Bitdepth Vinyl Crate.',
             needsReconnect: isScopeErr,
           });
           return;
         }
-      } else if (rawTrackId) {
-        let delRes = await fetch(
-          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(rawTrackId)}`,
+      }
+
+      res.json({ removed: true });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify API.' });
+    }
+  });
+
+  // --- Spotify Liked Songs (Check / Like / Unlike via 2026 /v1/me/library + legacy /v1/me/tracks fallback) ---
+
+  app.get('/api/spotify/liked/contains', async (req: Request, res: Response) => {
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Not connected to Spotify.' });
+      return;
+    }
+
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const trackIds = Array.from(
+      new Set(
+        rawIds
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 40);
+
+    if (trackIds.length === 0) {
+      res.json({ liked: {} });
+      return;
+    }
+
+    if (trackIds.some((id) => !SPOTIFY_ID_RE.test(id))) {
+      res.status(400).json({ error: 'Invalid Spotify track ID.' });
+      return;
+    }
+
+    try {
+      const urisParam = trackIds.map((id) => `spotify:track:${id}`).join(',');
+      let spRes = await fetch(
+        `https://api.spotify.com/v1/me/library/contains?uris=${encodeURIComponent(urisParam)}`,
+        {
+          headers: { Authorization: `Bearer ${active.session.accessToken}` },
+        }
+      );
+
+      if (spRes.status === 404 || spRes.status === 405 || spRes.status === 410) {
+        spRes = await fetch(
+          `https://api.spotify.com/v1/me/tracks/contains?ids=${encodeURIComponent(trackIds.join(','))}`,
+          {
+            headers: { Authorization: `Bearer ${active.session.accessToken}` },
+          }
+        );
+      }
+
+      if (!spRes.ok) {
+        const isScopeErr = spRes.status === 401 || spRes.status === 403;
+        res.status(spRes.status).json({
+          error: isScopeErr
+            ? 'Reconnect Spotify to check your Liked Songs.'
+            : 'Could not check liked status on Spotify.',
+          needsReconnect: isScopeErr,
+        });
+        return;
+      }
+
+      const flags = (await spRes.json()) as unknown;
+      const liked: Record<string, boolean> = {};
+      if (Array.isArray(flags)) {
+        trackIds.forEach((id, idx) => {
+          liked[id] = Boolean(flags[idx]);
+        });
+      }
+      res.json({ liked });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify API.' });
+    }
+  });
+
+  app.put('/api/spotify/liked', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Connect Spotify to like songs.' });
+      return;
+    }
+
+    const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
+    if (!trackId || !SPOTIFY_ID_RE.test(trackId)) {
+      res.status(400).json({ error: 'Invalid Spotify track ID.' });
+      return;
+    }
+
+    try {
+      const trackUri = `spotify:track:${trackId}`;
+      let spRes = await fetch(
+        `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(trackUri)}`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${active.session.accessToken}`,
+          },
+        }
+      );
+
+      if (spRes.status === 404 || spRes.status === 405 || spRes.status === 410) {
+        spRes = await fetch(
+          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackId)}`,
+          {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${active.session.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ids: [trackId] }),
+          }
+        );
+      }
+
+      if (!spRes.ok && spRes.status !== 204) {
+        const errText = await spRes.text().catch(() => '');
+        const isScopeErr =
+          spRes.status === 401 ||
+          spRes.status === 403 ||
+          /scope|insufficient/i.test(errText);
+        res.status(spRes.status).json({
+          error: isScopeErr
+            ? 'Reconnect Spotify once to grant permission to like songs.'
+            : 'Could not save this song to your Spotify Liked Songs.',
+          needsReconnect: isScopeErr,
+        });
+        return;
+      }
+
+      res.json({ liked: true, trackId });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Spotify API.' });
+    }
+  });
+
+  app.delete('/api/spotify/liked', async (req: Request, res: Response) => {
+    if (!verifySameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: 'Connect Spotify to update Liked Songs.' });
+      return;
+    }
+
+    const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
+    if (!trackId || !SPOTIFY_ID_RE.test(trackId)) {
+      res.status(400).json({ error: 'Invalid Spotify track ID.' });
+      return;
+    }
+
+    try {
+      const trackUri = `spotify:track:${trackId}`;
+      let spRes = await fetch(
+        `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(trackUri)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${active.session.accessToken}`,
+          },
+        }
+      );
+
+      if (spRes.status === 404 || spRes.status === 405 || spRes.status === 410) {
+        spRes = await fetch(
+          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackId)}`,
           {
             method: 'DELETE',
             headers: {
               Authorization: `Bearer ${active.session.accessToken}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ ids: [rawTrackId] }),
+            body: JSON.stringify({ ids: [trackId] }),
           }
         );
-        if (delRes.status === 404 || delRes.status === 410) {
-          const uriParam = encodeURIComponent(`spotify:track:${rawTrackId}`);
-          delRes = await fetch(`https://api.spotify.com/v1/me/library?uris=${uriParam}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${active.session.accessToken}` },
-          });
-        }
-        if (!delRes.ok && delRes.status !== 204) {
-          res.status(delRes.status).json({ error: 'Could not remove track from Spotify library.' });
-          return;
-        }
       }
-      res.json({ removed: true });
+
+      if (!spRes.ok && spRes.status !== 204) {
+        const errText = await spRes.text().catch(() => '');
+        const isScopeErr =
+          spRes.status === 401 ||
+          spRes.status === 403 ||
+          /scope|insufficient/i.test(errText);
+        res.status(spRes.status).json({
+          error: isScopeErr
+            ? 'Reconnect Spotify once to grant permission to update Liked Songs.'
+            : 'Could not remove this song from your Spotify Liked Songs.',
+          needsReconnect: isScopeErr,
+        });
+        return;
+      }
+
+      res.json({ liked: false, trackId });
     } catch {
-      res.status(502).json({ error: 'Could not reach Spotify Library API.' });
+      res.status(502).json({ error: 'Could not reach Spotify API.' });
     }
   });
 
@@ -1882,8 +2413,241 @@ async function startServer(): Promise<void> {
     return new Date().toISOString().slice(0, 10);
   }
 
+  const DIRECT_VIDEO_HOST_SUFFIXES = [
+    'nasa.gov',
+    'esa.int',
+    'eso.org',
+    'stsci.edu',
+    'wikimedia.org',
+  ];
+
+  function upgradeToHttpsUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const candidate = trimmed.startsWith('//')
+      ? `https:${trimmed}`
+      : trimmed.startsWith('http://')
+        ? `https://${trimmed.slice('http://'.length)}`
+        : trimmed;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:') return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  function isTrustedDirectVideoHost(hostname: string): boolean {
+    const lower = hostname.toLowerCase();
+    return DIRECT_VIDEO_HOST_SUFFIXES.some(
+      (suffix) => lower === suffix || lower.endsWith(`.${suffix}`)
+    );
+  }
+
+  function buildApodPermalink(isoDate: string): string {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+    if (!match) return 'https://apod.nasa.gov/apod/astropix.html';
+    const yy = match[1].slice(2);
+    return `https://apod.nasa.gov/apod/ap${yy}${match[2]}${match[3]}.html`;
+  }
+
+  function normalizeApodVideoUrl(rawUrl: string): {
+    url: string;
+    embedUrl?: string;
+    externalUrl: string;
+    thumbnailUrl?: string;
+    videoKind: ApodVideoKind;
+  } | null {
+    const safeUrl = upgradeToHttpsUrl(rawUrl);
+    if (!safeUrl) return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(safeUrl);
+    } catch {
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname;
+
+    // 1. YouTube (watch, embed, shorts, live, youtu.be)
+    if (
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'youtube-nocookie.com' ||
+      host === 'www.youtube-nocookie.com' ||
+      host === 'youtu.be'
+    ) {
+      let videoId: string | null = null;
+      if (host === 'youtu.be') {
+        videoId = pathname.replace(/^\/+/, '').split('/')[0] || null;
+      } else if (pathname.startsWith('/embed/')) {
+        videoId = pathname.slice('/embed/'.length).split('/')[0] || null;
+      } else if (pathname.startsWith('/shorts/')) {
+        videoId = pathname.slice('/shorts/'.length).split('/')[0] || null;
+      } else if (pathname.startsWith('/live/')) {
+        videoId = pathname.slice('/live/'.length).split('/')[0] || null;
+      } else {
+        videoId = parsed.searchParams.get('v');
+      }
+
+      if (videoId && /^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+        const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}?rel=0&modestbranding=1`;
+        return {
+          url: embedUrl,
+          embedUrl,
+          externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+          thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          videoKind: 'youtube',
+        };
+      }
+    }
+
+    // 2. Vimeo (vimeo.com/{id} or player.vimeo.com/video/{id})
+    if (host === 'vimeo.com' || host === 'www.vimeo.com' || host === 'player.vimeo.com') {
+      const vimeoMatch =
+        pathname.match(/^\/video\/(\d{5,15})(?:\/|$)/) ||
+        pathname.match(/^\/(\d{5,15})(?:\/|$)/);
+      if (vimeoMatch && vimeoMatch[1]) {
+        const videoId = vimeoMatch[1];
+        const embedUrl = `https://player.vimeo.com/video/${videoId}`;
+        return {
+          url: embedUrl,
+          embedUrl,
+          externalUrl: `https://vimeo.com/${videoId}`,
+          videoKind: 'vimeo',
+        };
+      }
+    }
+
+    // 3. Direct HTML5 video on trusted astronomy/NASA hosts
+    if (
+      /\.(mp4|webm|mov|m4v|ogv)$/i.test(pathname) &&
+      isTrustedDirectVideoHost(host)
+    ) {
+      return {
+        url: safeUrl,
+        embedUrl: safeUrl,
+        externalUrl: safeUrl,
+        videoKind: 'direct',
+      };
+    }
+
+    // 4. Safe external HTTPS link (never placed in an iframe)
+    return {
+      url: safeUrl,
+      externalUrl: safeUrl,
+      videoKind: 'external',
+    };
+  }
+
+  function looksLikeVideoUrl(rawUrl: string): boolean {
+    const safeUrl = upgradeToHttpsUrl(rawUrl);
+    if (!safeUrl) return false;
+    try {
+      const parsed = new URL(safeUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'youtube.com' ||
+        host === 'www.youtube.com' ||
+        host === 'm.youtube.com' ||
+        host === 'youtube-nocookie.com' ||
+        host === 'www.youtube-nocookie.com' ||
+        host === 'youtu.be' ||
+        host === 'vimeo.com' ||
+        host === 'www.vimeo.com' ||
+        host === 'player.vimeo.com'
+      ) {
+        return true;
+      }
+      return /\.(mp4|webm|mov|m4v|ogv)$/i.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  function buildApodEntryFromApiItem(
+    item: Record<string, unknown>,
+    fallbackDate: string
+  ): ApodEntry | null {
+    if (!item || typeof item.title !== 'string') return null;
+
+    const date = typeof item.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.date)
+      ? item.date
+      : fallbackDate;
+    const explanation = typeof item.explanation === 'string' ? item.explanation.trim() : '';
+    const copyright = typeof item.copyright === 'string' ? item.copyright.trim() : undefined;
+    const rawThumbnail = upgradeToHttpsUrl(item.thumbnail_url) || undefined;
+    const rawUrl = upgradeToHttpsUrl(item.url);
+    const rawMediaType = typeof item.media_type === 'string' ? item.media_type.toLowerCase() : 'image';
+    const permalink = buildApodPermalink(date);
+
+    if (rawMediaType === 'video' || (rawUrl && looksLikeVideoUrl(rawUrl))) {
+      const normalized = rawUrl ? normalizeApodVideoUrl(rawUrl) : null;
+      return {
+        date,
+        title: item.title.trim(),
+        explanation,
+        url: normalized?.url || permalink,
+        embedUrl: normalized?.embedUrl,
+        externalUrl: normalized?.externalUrl || permalink,
+        thumbnailUrl: rawThumbnail || normalized?.thumbnailUrl,
+        media_type: 'video',
+        videoKind: normalized?.videoKind || 'external',
+        copyright: copyright || undefined,
+        source: 'nasa-live',
+      };
+    }
+
+    if (rawMediaType === 'image' && rawUrl) {
+      const hdurl = upgradeToHttpsUrl(item.hdurl) || undefined;
+      return {
+        date,
+        title: item.title.trim(),
+        explanation,
+        url: rawUrl,
+        hdurl,
+        externalUrl: permalink,
+        media_type: 'image',
+        copyright: copyright || undefined,
+        source: 'nasa-live',
+      };
+    }
+
+    return {
+      date,
+      title: item.title.trim(),
+      explanation,
+      url: rawUrl || permalink,
+      externalUrl: rawUrl || permalink,
+      thumbnailUrl: rawThumbnail,
+      media_type: 'other',
+      copyright: copyright || undefined,
+      source: 'nasa-live',
+    };
+  }
+
+  function resolveRelativeApodAssetUrl(raw: string, base: string): string | null {
+    const decoded = decodeHtmlEntities(raw).trim();
+    if (!decoded) return null;
+    try {
+      const resolved = new URL(decoded, base);
+      if (resolved.protocol === 'http:') {
+        resolved.protocol = 'https:';
+      }
+      if (resolved.protocol !== 'https:') return null;
+      return resolved.toString();
+    } catch {
+      return null;
+    }
+  }
+
   async function fetchLiveNasaScienceApod(): Promise<ApodEntry> {
-    const pageRes = await fetch('https://science.nasa.gov/apod/', {
+    const baseUrl = 'https://science.nasa.gov/apod/';
+    const pageRes = await fetch(baseUrl, {
       headers: {
         'User-Agent': 'BitdepthObservatory/1.0 (+https://science.nasa.gov/apod/)',
         Accept: 'text/html',
@@ -1897,56 +2661,11 @@ async function startServer(): Promise<void> {
 
     const html = await pageRes.text();
     const contentStart = html.lastIndexOf('smd-embed-post__content');
-    const block = contentStart !== -1 ? html.slice(contentStart, contentStart + 20000) : html;
+    const block = contentStart !== -1 ? html.slice(contentStart, contentStart + 24000) : html;
 
     // Extract title
     const titleMatch = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
     const title = titleMatch ? stripHtmlTags(titleMatch[1]) : 'Astronomy Picture of the Day';
-
-    // Extract media (image or embedded video)
-    let mediaType: 'image' | 'video' = 'image';
-    let mediaUrl = '';
-    let hdUrl: string | undefined;
-
-    const mediaSectionMatch = block.match(
-      /media-detail-hero__media[\s\S]*?<h2/i
-    );
-    const mediaSection = mediaSectionMatch ? mediaSectionMatch[0] : block;
-
-    const imgMatch = mediaSection.match(/<img[^>]+src=["']([^"']+)["']/i);
-    const iframeMatch = mediaSection.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-
-    if (imgMatch && imgMatch[1]) {
-      const rawUrl = decodeHtmlEntities(imgMatch[1]);
-      if (isSafeHttpsUrl(rawUrl)) {
-        mediaUrl = rawUrl;
-        // Strip dynamic resize query params for HD link if available
-        const baseClean = rawUrl.split('?')[0];
-        if (isSafeHttpsUrl(baseClean)) {
-          hdUrl = baseClean;
-        }
-      }
-    } else if (iframeMatch && iframeMatch[1]) {
-      const rawVid = decodeHtmlEntities(iframeMatch[1]);
-      if (isSafeHttpsUrl(rawVid)) {
-        mediaType = 'video';
-        mediaUrl = rawVid;
-      }
-    }
-
-    if (!mediaUrl) {
-      throw new Error('Could not locate APOD media URL on NASA Science page.');
-    }
-
-    // Extract astronomer explanation (removing leading "Explanation:" and trailing "Tomorrow: ...")
-    const descMatch = block.match(
-      /media-detail-hero__description[^>]*>([\s\S]*?)<\/p>/i
-    );
-    let explanation = descMatch ? stripHtmlTags(descMatch[1]) : '';
-    explanation = explanation
-      .replace(/^Explanation:\s*/i, '')
-      .replace(/\s*Tomorrow:\s*[\s\S]*$/i, '')
-      .trim();
 
     // Extract date and credit from the official meta table
     const dateRowMatch = block.match(
@@ -1961,23 +2680,226 @@ async function startServer(): Promise<void> {
     );
     const copyright = creditRowMatch ? stripHtmlTags(creditRowMatch[1]) : undefined;
 
-    return {
-      date,
-      title,
-      explanation,
-      url: mediaUrl,
-      hdurl: hdUrl,
-      media_type: mediaType,
-      copyright: copyright || undefined,
-      source: 'nasa-live',
-    };
+    // Extract astronomer explanation (removing leading "Explanation:" and trailing "Tomorrow: ...")
+    const descMatch = block.match(
+      /media-detail-hero__description[^>]*>([\s\S]*?)<\/p>/i
+    );
+    let explanation = descMatch ? stripHtmlTags(descMatch[1]) : '';
+    explanation = explanation
+      .replace(/^Explanation:\s*/i, '')
+      .replace(/\s*Tomorrow:\s*[\s\S]*$/i, '')
+      .trim();
+
+    // Extract media: check video embeds & <video> BEFORE <img> so video APODs are never misread as images!
+    const mediaSectionMatch = block.match(
+      /media-detail-hero__media[\s\S]*?<h2/i
+    );
+    const mediaSection = mediaSectionMatch ? mediaSectionMatch[0] : block;
+
+    const iframeSrcMatch =
+      mediaSection.match(/<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"']+)["']/i);
+    const videoSourceMatch =
+      mediaSection.match(/<source[^>]+src=["']([^"']+\.(?:mp4|webm|mov|m4v|ogv)(?:\?[^"']*)?)["']/i) ||
+      mediaSection.match(/<video[^>]+src=["']([^"']+\.(?:mp4|webm|mov|m4v|ogv)(?:\?[^"']*)?)["']/i);
+    const videoPosterMatch = mediaSection.match(/<video[^>]+poster=["']([^"']+)["']/i);
+    const videoLinkMatch = mediaSection.match(
+      /<a[^>]+href=["'](https?:\/\/(?:www\.)?(?:youtube\.com|youtu\.be|vimeo\.com)[^"']+)["']/i
+    );
+    const imgMatch = mediaSection.match(/<img[^>]+src=["']([^"']+)["']/i);
+
+    const thumbnailCandidate =
+      (videoPosterMatch?.[1] && resolveRelativeApodAssetUrl(videoPosterMatch[1], baseUrl)) ||
+      (imgMatch?.[1] && resolveRelativeApodAssetUrl(imgMatch[1], baseUrl)) ||
+      undefined;
+
+    const permalink = buildApodPermalink(date);
+
+    // Priority 1: Embedded iframe video (YouTube/Vimeo/etc.)
+    if (iframeSrcMatch && iframeSrcMatch[1]) {
+      const resolvedIframe = resolveRelativeApodAssetUrl(iframeSrcMatch[1], baseUrl);
+      const normalized = resolvedIframe ? normalizeApodVideoUrl(resolvedIframe) : null;
+      if (normalized) {
+        return {
+          date,
+          title,
+          explanation,
+          url: normalized.url,
+          embedUrl: normalized.embedUrl,
+          externalUrl: normalized.externalUrl,
+          thumbnailUrl: thumbnailCandidate || normalized.thumbnailUrl,
+          media_type: 'video',
+          videoKind: normalized.videoKind,
+          copyright: copyright || undefined,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    // Priority 2: Direct HTML5 <video> / <source>
+    if (videoSourceMatch && videoSourceMatch[1]) {
+      const resolvedVideo = resolveRelativeApodAssetUrl(videoSourceMatch[1], baseUrl);
+      const normalized = resolvedVideo ? normalizeApodVideoUrl(resolvedVideo) : null;
+      if (normalized) {
+        return {
+          date,
+          title,
+          explanation,
+          url: normalized.url,
+          embedUrl: normalized.embedUrl,
+          externalUrl: normalized.externalUrl,
+          thumbnailUrl: thumbnailCandidate || normalized.thumbnailUrl,
+          media_type: 'video',
+          videoKind: normalized.videoKind,
+          copyright: copyright || undefined,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    // Priority 3: Linked YouTube/Vimeo video inside the hero media block
+    if (videoLinkMatch && videoLinkMatch[1]) {
+      const normalized = normalizeApodVideoUrl(decodeHtmlEntities(videoLinkMatch[1]));
+      if (normalized) {
+        return {
+          date,
+          title,
+          explanation,
+          url: normalized.url,
+          embedUrl: normalized.embedUrl,
+          externalUrl: normalized.externalUrl,
+          thumbnailUrl: thumbnailCandidate || normalized.thumbnailUrl,
+          media_type: 'video',
+          videoKind: normalized.videoKind,
+          copyright: copyright || undefined,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    // Priority 4: Standard NASA APOD photograph
+    if (imgMatch && imgMatch[1]) {
+      const resolvedImg = resolveRelativeApodAssetUrl(imgMatch[1], baseUrl);
+      if (resolvedImg) {
+        const baseClean = resolvedImg.split('?')[0];
+        const hdUrl = isSafeHttpsUrl(baseClean) ? baseClean : undefined;
+        return {
+          date,
+          title,
+          explanation,
+          url: resolvedImg,
+          hdurl: hdUrl,
+          externalUrl: permalink,
+          media_type: 'image',
+          copyright: copyright || undefined,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    throw new Error('Could not locate APOD media URL on NASA Science page.');
+  }
+
+  async function fetchClassicApodHtml(): Promise<ApodEntry> {
+    const baseUrl = 'https://apod.nasa.gov/apod/astropix.html';
+    const pageRes = await fetch(baseUrl, {
+      headers: {
+        'User-Agent': 'BitdepthObservatory/1.0 (+https://apod.nasa.gov/apod/)',
+        Accept: 'text/html',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!pageRes.ok) {
+      throw new Error(`Classic NASA APOD HTTP ${pageRes.status}`);
+    }
+
+    const html = await pageRes.text();
+    const todayKey = new Date().toISOString().slice(0, 10);
+
+    // Date usually sits right below the opening heading
+    const dateMatch = html.match(/<p>\s*(\d{4}\s+[A-Za-z]+\s+\d{1,2})\s*<br/i);
+    const date = dateMatch ? formatIsoFromHumanDate(dateMatch[1]) : todayKey;
+    const permalink = buildApodPermalink(date);
+
+    // Title sits in the first centered <b>...</b> after the media block
+    const titleMatch = html.match(/<center>[\s\S]*?<\/center>\s*<center>\s*<b>([\s\S]*?)<\/b>/i);
+    const title = titleMatch ? stripHtmlTags(titleMatch[1]) : 'Astronomy Picture of the Day';
+
+    // Explanation sits between "Explanation:" and "<p> <center>"
+    const expMatch = html.match(/<b>\s*Explanation:\s*<\/b>([\s\S]*?)<p>\s*<center>/i);
+    const explanation = expMatch ? stripHtmlTags(expMatch[1]) : '';
+
+    // Check video iframe / <video> first
+    const iframeMatch = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+    const videoSourceMatch =
+      html.match(/<source[^>]+src=["']([^"']+\.(?:mp4|webm|mov|m4v|ogv)(?:\?[^"']*)?)["']/i) ||
+      html.match(/<video[^>]+src=["']([^"']+\.(?:mp4|webm|mov|m4v|ogv)(?:\?[^"']*)?)["']/i);
+    const imgMatch = html.match(/<img[^>]+src=["'](image\/[^"']+)["']/i);
+
+    if (iframeMatch && iframeMatch[1]) {
+      const resolved = resolveRelativeApodAssetUrl(iframeMatch[1], baseUrl);
+      const normalized = resolved ? normalizeApodVideoUrl(resolved) : null;
+      if (normalized) {
+        return {
+          date,
+          title,
+          explanation,
+          url: normalized.url,
+          embedUrl: normalized.embedUrl,
+          externalUrl: normalized.externalUrl,
+          thumbnailUrl: normalized.thumbnailUrl,
+          media_type: 'video',
+          videoKind: normalized.videoKind,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    if (videoSourceMatch && videoSourceMatch[1]) {
+      const resolved = resolveRelativeApodAssetUrl(videoSourceMatch[1], baseUrl);
+      const normalized = resolved ? normalizeApodVideoUrl(resolved) : null;
+      if (normalized) {
+        return {
+          date,
+          title,
+          explanation,
+          url: normalized.url,
+          embedUrl: normalized.embedUrl,
+          externalUrl: normalized.externalUrl,
+          thumbnailUrl: normalized.thumbnailUrl,
+          media_type: 'video',
+          videoKind: normalized.videoKind,
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    if (imgMatch && imgMatch[1]) {
+      const resolvedImg = resolveRelativeApodAssetUrl(imgMatch[1], baseUrl);
+      if (resolvedImg) {
+        return {
+          date,
+          title,
+          explanation,
+          url: resolvedImg,
+          hdurl: resolvedImg,
+          externalUrl: permalink,
+          media_type: 'image',
+          source: 'nasa-live',
+        };
+      }
+    }
+
+    throw new Error('Could not parse classic NASA APOD media.');
   }
 
   let todayApodCache: { fetchedAt: number; dayKey: string; entry: ApodEntry } | null = null;
 
-  app.get('/api/nasa/apod', async (_req: Request, res: Response) => {
+  app.get('/api/nasa/apod', async (req: Request, res: Response) => {
     const todayKey = new Date().toISOString().slice(0, 10);
+    const forceRefresh = req.query.refresh === '1';
     if (
+      !forceRefresh &&
       todayApodCache &&
       todayApodCache.dayKey === todayKey &&
       Date.now() - todayApodCache.fetchedAt < 30 * 60_000
@@ -1989,27 +2911,18 @@ async function startServer(): Promise<void> {
     const secrets = await getReadOnlyServiceSecrets();
     const apiKey = secrets.nasaApiKey || 'DEMO_KEY';
 
-    // 1. Try api.nasa.gov first when a personal NASA API key is configured (or as quick first attempt)
+    // 1. Try api.nasa.gov first when a personal NASA API key is configured (with thumbs=true for video posters)
     if (apiKey && apiKey !== 'DEMO_KEY') {
       try {
-        const params = new URLSearchParams({ api_key: apiKey });
+        const params = new URLSearchParams({ api_key: apiKey, thumbs: 'true' });
         const nasaRes = await fetch(`https://api.nasa.gov/planetary/apod?${params.toString()}`, {
           signal: AbortSignal.timeout(7000),
         });
 
         if (nasaRes.ok) {
           const item = (await nasaRes.json()) as Record<string, unknown>;
-          if (item && typeof item.title === 'string' && isSafeHttpsUrl(item.url)) {
-            const entry: ApodEntry = {
-              date: typeof item.date === 'string' ? item.date : todayKey,
-              title: item.title,
-              explanation: typeof item.explanation === 'string' ? item.explanation : '',
-              url: item.url,
-              hdurl: isSafeHttpsUrl(item.hdurl) ? item.hdurl : undefined,
-              media_type: item.media_type === 'video' ? 'video' : 'image',
-              copyright: typeof item.copyright === 'string' ? item.copyright.trim() : undefined,
-              source: 'nasa-live',
-            };
+          const entry = buildApodEntryFromApiItem(item, todayKey);
+          if (entry) {
             todayApodCache = { fetchedAt: Date.now(), dayKey: todayKey, entry };
             res.json(entry);
             return;
@@ -2020,43 +2933,46 @@ async function startServer(): Promise<void> {
       }
     }
 
-    // 2. Fetch today's official NASA Astronomy Picture of the Day directly from science.nasa.gov/apod/
-    //    (immune to DEMO_KEY's shared-IP 429 rate limits!)
+    // 2. Fetch today's official NASA APOD directly from science.nasa.gov/apod/
+    //    (immune to DEMO_KEY's shared-IP 429 rate limits, checks videos before images)
     try {
       const entry = await fetchLiveNasaScienceApod();
       todayApodCache = { fetchedAt: Date.now(), dayKey: todayKey, entry };
       res.json(entry);
       return;
     } catch {
-      // Final attempt with api.nasa.gov DEMO_KEY in case science.nasa.gov had a transient hiccup
+      // 3. Fallback to classic apod.nasa.gov/apod/astropix.html
       try {
-        const nasaRes = await fetch('https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY', {
-          signal: AbortSignal.timeout(6000),
-        });
-        if (nasaRes.ok) {
-          const item = (await nasaRes.json()) as Record<string, unknown>;
-          if (item && typeof item.title === 'string' && isSafeHttpsUrl(item.url)) {
-            const entry: ApodEntry = {
-              date: typeof item.date === 'string' ? item.date : todayKey,
-              title: item.title,
-              explanation: typeof item.explanation === 'string' ? item.explanation : '',
-              url: item.url,
-              hdurl: isSafeHttpsUrl(item.hdurl) ? item.hdurl : undefined,
-              media_type: item.media_type === 'video' ? 'video' : 'image',
-              copyright: typeof item.copyright === 'string' ? item.copyright.trim() : undefined,
-              source: 'nasa-live',
-            };
-            todayApodCache = { fetchedAt: Date.now(), dayKey: todayKey, entry };
-            res.json(entry);
-            return;
-          }
-        }
+        const entry = await fetchClassicApodHtml();
+        todayApodCache = { fetchedAt: Date.now(), dayKey: todayKey, entry };
+        res.json(entry);
+        return;
       } catch {
-        // ignore
+        // 4. Final attempt with api.nasa.gov DEMO_KEY & thumbs=true
+        try {
+          const nasaRes = await fetch(
+            'https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY&thumbs=true',
+            {
+              signal: AbortSignal.timeout(6000),
+            }
+          );
+          if (nasaRes.ok) {
+            const item = (await nasaRes.json()) as Record<string, unknown>;
+            const entry = buildApodEntryFromApiItem(item, todayKey);
+            if (entry) {
+              todayApodCache = { fetchedAt: Date.now(), dayKey: todayKey, entry };
+              res.json(entry);
+              return;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        res.status(503).json({
+          error:
+            'Could not reach NASA Astronomy Picture of the Day right now. Please try again in a moment.',
+        });
       }
-      res.status(503).json({
-        error: 'Could not reach NASA Astronomy Picture of the Day right now. Please try again in a moment.',
-      });
     }
   });
 

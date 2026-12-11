@@ -5,6 +5,7 @@ import type {
   AmbientLevels,
   CharacterActivity,
   CharacterProfile,
+  CraftedDrinkRecord,
   CrateGenreId,
   HotspotAction,
   SceneConfig,
@@ -25,7 +26,9 @@ import {
   PixelCharacterGlyph,
   PixelMapGlyph,
   PixelSlidersGlyph,
+  PixelSpeakerGlyph,
   PixelTimeGlyph,
+  PixelVerticalSlider,
 } from './PixelUi';
 import { SoundscapeDropdown } from './SoundscapeDropdown';
 import {
@@ -58,6 +61,10 @@ interface DioramaStageProps {
   ambientLevels: AmbientLevels;
   ambientMaster: number;
   ambientMuted: boolean;
+  musicVolume: number;
+  musicMuted: boolean;
+  onChangeMusicVolume: (vol: number) => void;
+  onToggleMusicMute: () => void;
   onChangeAmbientChannel: (channel: AmbientChannelId, value: number) => void;
   onChangeAmbientMaster: (vol: number) => void;
   onToggleAmbientMute: () => void;
@@ -93,6 +100,7 @@ interface DioramaStageProps {
   onCommitPlacedTrack?: (track: TrackItem, nextQueue?: TrackItem[]) => void;
   onDropCarriedAlbum?: () => void;
   onQuickPlayCarriedAlbum?: () => void;
+  heldDrink?: CraftedDrinkRecord | null;
 }
 
 const GENRE_SLEEVE_COLOR: Record<CrateGenreId, string> = {
@@ -141,6 +149,10 @@ export function DioramaStage({
   ambientLevels,
   ambientMaster,
   ambientMuted,
+  musicVolume,
+  musicMuted,
+  onChangeMusicVolume,
+  onToggleMusicMute,
   onChangeAmbientChannel,
   onChangeAmbientMaster,
   onToggleAmbientMute,
@@ -162,6 +174,7 @@ export function DioramaStage({
   onCommitPlacedTrack,
   onDropCarriedAlbum,
   onQuickPlayCarriedAlbum,
+  heldDrink = null,
 }: DioramaStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trainSpriteRef = useRef<HTMLCanvasElement | null>(null);
@@ -186,6 +199,30 @@ export function DioramaStage({
     record: TurntableRecordVisual;
     phase: 'walking' | 'holding' | 'lowering' | 'needle';
   } | null>(null);
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const volumeWrapRef = useRef<HTMLDivElement | null>(null);
+  const effectiveMusicVolume = musicMuted ? 0 : musicVolume;
+
+  // Close the upper-right music volume dropdown when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!volumeOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (volumeWrapRef.current && !volumeWrapRef.current.contains(e.target as Node)) {
+        setVolumeOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVolumeOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [volumeOpen]);
 
   const clearInteractionSequence = () => {
     for (const id of sequenceTimersRef.current) {
@@ -1067,7 +1104,8 @@ export function DioramaStage({
             isPlaying={isPlaying}
             beatPulse={beatPulse}
             seated={charSeated && !walking}
-            holdingMug={scene.id === 'coffee-shop' && sceneProps.espressoBrewing}
+            holdingMug={Boolean(heldDrink) || (scene.id === 'coffee-shop' && sceneProps.espressoBrewing)}
+            heldDrink={heldDrink}
             waving={waving}
             walking={walking}
             facingLeft={facingLeft}
@@ -1308,7 +1346,7 @@ export function DioramaStage({
         )}
       </div>
 
-      {/* 6. Floating Top-Left Square 16-Bit Map Glyph Button & Spotify Button */}
+      {/* 6. Floating Top-Left Square 16-Bit Map · Time Cycle · Spotify Buttons */}
       <div
         onClick={(e) => e.stopPropagation()}
         className="fixed top-4 left-4 z-30 flex items-center gap-3"
@@ -1322,6 +1360,17 @@ export function DioramaStage({
           className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
         >
           <PixelMapGlyph />
+        </button>
+
+        {/* Single Square Time-of-Day Cycle Button (Day -> Sunset -> Midnight) */}
+        <button
+          type="button"
+          onClick={onCycleTimeOfDay}
+          title={`${currentTimeLabel} — Click for ${nextTimeLabel}`}
+          aria-label={`Time of day: ${currentTimeLabel}. Switch to ${nextTimeLabel}`}
+          className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
+        >
+          <PixelTimeGlyph timeOfDay={timeOfDay} />
         </button>
 
         <button
@@ -1341,22 +1390,11 @@ export function DioramaStage({
         </button>
       </div>
 
-      {/* 7. Floating Top-Right Square 16-Bit Glyph Controls (Time Cycle · Character Portrait · Soundscape Dropdown) */}
+      {/* 7. Floating Top-Right Square 16-Bit Glyph Controls (Character Portrait · Soundscape Dropdown · Volume Slider) */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className="fixed top-4 right-4 z-30 flex items-center gap-3"
+        className="fixed top-4 right-4 z-30 flex items-center gap-3 select-none"
       >
-        {/* Single Square Time-of-Day Cycle Button (Day -> Sunset -> Midnight) */}
-        <button
-          type="button"
-          onClick={onCycleTimeOfDay}
-          title={`${currentTimeLabel} — Click for ${nextTimeLabel}`}
-          aria-label={`Time of day: ${currentTimeLabel}. Switch to ${nextTimeLabel}`}
-          className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
-        >
-          <PixelTimeGlyph timeOfDay={timeOfDay} />
-        </button>
-
         {/* Square Character Customization Button displaying live pixel glyph of the character */}
         <button
           type="button"
@@ -1374,7 +1412,10 @@ export function DioramaStage({
             type="button"
             data-soundscape-trigger="true"
             data-active={soundscapeOpen}
-            onClick={onToggleSoundscape}
+            onClick={() => {
+              setVolumeOpen(false);
+              onToggleSoundscape();
+            }}
             title="Soundscape settings"
             aria-label="Toggle soundscape settings"
             aria-expanded={soundscapeOpen}
@@ -1395,6 +1436,60 @@ export function DioramaStage({
             onToggleMute={onToggleAmbientMute}
             onResetSceneDefaults={onResetAmbient}
           />
+        </div>
+
+        {/* Square Music Volume Button with Pop-Down Vertical 16-Bit Slider */}
+        <div ref={volumeWrapRef} className="relative">
+          <button
+            type="button"
+            data-active={volumeOpen}
+            onClick={() => {
+              if (soundscapeOpen) onCloseSoundscape();
+              setVolumeOpen((open) => !open);
+            }}
+            title={`Volume: ${Math.round(effectiveMusicVolume * 100)}%`}
+            aria-label="Toggle volume slider"
+            aria-expanded={volumeOpen}
+            className="pixel-square-btn w-11 h-11 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
+          >
+            <PixelSpeakerGlyph muted={musicMuted || musicVolume === 0} />
+          </button>
+
+          {volumeOpen && (
+            <div
+              role="dialog"
+              aria-label="Music volume slider"
+              className="pixel-panel absolute top-[calc(100%+14px)] right-0 w-12 py-3 px-2 flex flex-col items-center gap-2.5"
+            >
+              <span className="font-pixel text-[9px] font-bold text-[#5C2A11] tabular-nums leading-none">
+                {Math.round(effectiveMusicVolume * 100)}%
+              </span>
+
+              <PixelVerticalSlider
+                value={effectiveMusicVolume}
+                min={0}
+                max={1}
+                step={0.01}
+                height={124}
+                onChange={onChangeMusicVolume}
+                ariaLabel="Music volume"
+              />
+
+              <button
+                type="button"
+                onClick={onToggleMusicMute}
+                title={musicMuted || musicVolume === 0 ? 'Unmute music' : 'Mute music'}
+                aria-label={musicMuted || musicVolume === 0 ? 'Unmute music' : 'Mute music'}
+                className="w-7 h-7 flex items-center justify-center cursor-pointer hover:bg-[#FFF2E0] active:translate-y-0.5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E89B4C]"
+                style={{
+                  backgroundColor: musicMuted || musicVolume === 0 ? '#F3B25B' : '#F6CFA2',
+                  border: '2px solid #5C2A11',
+                }}
+              >
+                <PixelSpeakerGlyph muted={musicMuted || musicVolume === 0} />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

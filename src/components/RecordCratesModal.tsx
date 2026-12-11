@@ -7,7 +7,7 @@ import type {
   TrackItem,
 } from '../types/bitdepth';
 import { PixelAlbumCover } from './PixelAlbumCover';
-import { PixelCloseGlyph, PixelResetGlyph } from './PixelUi';
+import { PixelCloseGlyph, PixelHeartGlyph, PixelResetGlyph } from './PixelUi';
 
 interface RecordCratesModalProps {
   open: boolean;
@@ -26,6 +26,9 @@ interface RecordCratesModalProps {
   onAddAlbumToQueue?: (tracks: TrackItem[], albumTitle: string) => void;
   onSaveAlbumToCrate?: (album: SpotifyCrateAlbum) => void;
   savedAlbumIds?: Set<string>;
+  likedTrackIds?: Record<string, boolean>;
+  onToggleLikeTrack?: (track: TrackItem) => void;
+  onCheckLikedTracks?: (trackIds: string[]) => void;
 }
 
 interface GenreCrateMeta {
@@ -253,6 +256,9 @@ export function RecordCratesModal({
   onAddAlbumToQueue,
   onSaveAlbumToCrate,
   savedAlbumIds,
+  likedTrackIds,
+  onToggleLikeTrack,
+  onCheckLikedTracks,
 }: RecordCratesModalProps) {
   const [selectedGenre, setSelectedGenre] = useState<CrateGenreId | null>(null);
   const [crateCache, setCrateCache] = useState<Partial<Record<CrateGenreId, SpotifyCrateAlbum[]>>>(
@@ -370,6 +376,9 @@ export function RecordCratesModal({
       .then((tracks) => {
         if (cancelled) return;
         setTrackCache((prev) => ({ ...prev, [albumId]: tracks }));
+        if (spotifyConnected && onCheckLikedTracks) {
+          onCheckLikedTracks(tracks.filter((t) => t.source === 'spotify').map((t) => t.id));
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -384,7 +393,7 @@ export function RecordCratesModal({
     return () => {
       cancelled = true;
     };
-  }, [open, clickedAlbum, trackCache, onLoadAlbumTracks]);
+  }, [open, clickedAlbum, trackCache, onLoadAlbumTracks, spotifyConnected, onCheckLikedTracks]);
 
   const handleOpenCrate = (genre: CrateGenreId) => {
     soundscapeEngine.playLampClickSfx();
@@ -1053,6 +1062,35 @@ export function RecordCratesModal({
                                   {formatDuration(trk.durationMs)}
                                 </span>
                               </button>
+                              {onToggleLikeTrack && (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleLikeTrack(trk)}
+                                  title={
+                                    likedTrackIds?.[trk.id]
+                                      ? `Remove "${trk.title}" from Liked Songs`
+                                      : `Like "${trk.title}"`
+                                  }
+                                  aria-label={
+                                    likedTrackIds?.[trk.id]
+                                      ? `Unlike ${trk.title}`
+                                      : `Like ${trk.title}`
+                                  }
+                                  aria-pressed={Boolean(likedTrackIds?.[trk.id])}
+                                  className="px-1.5 flex items-center justify-center shrink-0 cursor-pointer active:translate-y-0.5"
+                                  style={{
+                                    backgroundColor: likedTrackIds?.[trk.id]
+                                      ? '#F7C072'
+                                      : '#FDE2C4',
+                                    border: '2px solid #5C2A11',
+                                  }}
+                                >
+                                  <PixelHeartGlyph
+                                    filled={Boolean(likedTrackIds?.[trk.id])}
+                                    size={13}
+                                  />
+                                </button>
+                              )}
                               {onAddTrackToQueue && (
                                 <button
                                   type="button"

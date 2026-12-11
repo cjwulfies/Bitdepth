@@ -223,13 +223,19 @@ export interface SpotifyStatus {
   redirectUri: string;
 }
 
+export type ApodVideoKind = 'youtube' | 'vimeo' | 'direct' | 'external';
+
 export interface ApodData {
   date: string;
   title: string;
   explanation: string;
   url: string;
+  embedUrl?: string;
+  externalUrl?: string;
+  thumbnailUrl?: string;
   hdurl?: string;
-  media_type: 'image' | 'video';
+  media_type: 'image' | 'video' | 'other';
+  videoKind?: ApodVideoKind;
   copyright?: string;
   source: 'nasa-live' | 'archive-fallback';
 }
@@ -269,4 +275,57 @@ export interface SavedCrateAlbum {
   savedToSpotify: boolean;
   addedAt: number;
   track?: TrackItem;
+}
+
+export type EqPresetId =
+  | 'flat'
+  | 'tube-warm'
+  | 'vinyl-lofi'
+  | 'bass-boost'
+  | 'jazz-club'
+  | 'crisp-hifi'
+  | 'midnight'
+  | 'custom';
+
+/** Gain in dB (-12 to +12) for [60Hz, 250Hz, 1kHz, 4kHz, 12kHz] */
+export type EqBandGains = [number, number, number, number, number];
+
+export interface TubeAmpEqState {
+  enabled: boolean;
+  presetId: EqPresetId;
+  bands: EqBandGains;
+  customBands: EqBandGains;
+  tubeWarmth: number; // 0..100
+  customTubeWarmth: number; // 0..100
+  applyToAmbient: boolean;
+}
+
+export type DrinkBaseType = 'espresso' | 'tea' | 'hot-chocolate';
+export type TeaVariety = 'matcha' | 'earl-grey' | 'chai' | 'chamomile';
+export type MilkKind = 'none' | 'whole' | 'oat' | 'hot-water';
+export type CupVessel = 'ceramic-mug' | 'cafe-glass';
+export type LatteArtPattern = 'none' | 'heart' | 'rosetta' | 'star';
+export type DrinkToppingId =
+  | 'sugar'
+  | 'cream'
+  | 'cinnamon'
+  | 'whipped-cream'
+  | 'cocoa'
+  | 'caramel'
+  | 'honey'
+  | 'marshmallows';
+
+export interface CraftedDrinkRecord {
+  id: string;
+  name: string;
+  base: DrinkBaseType;
+  teaVariety?: TeaVariety;
+  espressoShots: number;
+  milk: MilkKind;
+  milkSteamed: boolean;
+  iced: boolean;
+  vessel: CupVessel;
+  latteArt: LatteArtPattern;
+  toppings: DrinkToppingId[];
+  createdAt: number;
 }

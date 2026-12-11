@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lofiSynthEngine } from './audio/lofiSynthEngine';
+import { masterAudioBus } from './audio/masterAudioBus';
 import { soundscapeEngine } from './audio/soundscapeEngine';
+import { BaristaStudioDrawer } from './components/BaristaStudioDrawer';
 import { CharacterStudioDrawer } from './components/CharacterStudioDrawer';
 import { DioramaStage } from './components/DioramaStage';
 import { RecordCratesModal } from './components/RecordCratesModal';
@@ -8,19 +10,23 @@ import { SavedCrateModal } from './components/SavedCrateModal';
 import { TelescopeModal } from './components/TelescopeModal';
 import { TransportBar } from './components/TransportBar';
 import { TravelLoadingScreen } from './components/TravelLoadingScreen';
+import { TubeAmpEqModal } from './components/TubeAmpEqModal';
 import { VinylCrateDrawer } from './components/VinylCrateDrawer';
 import { WorldMapModal } from './components/WorldMapModal';
+import { DEFAULT_TUBE_AMP_EQ } from './data/eqPresets';
 import {
   BUILTIN_LOFI_PLAYLISTS,
   DEFAULT_CHARACTER,
   SCENES,
 } from './data/scenes';
-import { useGoogleAuth } from './hooks/useGoogleAuth';
 import { useSpotifyPlayer } from './hooks/useSpotifyPlayer';
 import type {
   AmbientChannelId,
   AmbientLevels,
   CharacterProfile,
+  CraftedDrinkRecord,
+  EqBandGains,
+  EqPresetId,
   HotspotAction,
   LocationId,
   QueuedTrackItem,
@@ -29,6 +35,7 @@ import type {
   SpotifyCrateAlbum,
   TimeOfDay,
   TrackItem,
+  TubeAmpEqState,
 } from './types/bitdepth';
 
 type ActivePanel =
@@ -36,6 +43,8 @@ type ActivePanel =
   | 'record-crates'
   | 'saved-crate'
   | 'telescope'
+  | 'tube-amp-eq'
+  | 'barista'
   | 'character'
   | 'soundscape'
   | 'map'
@@ -45,6 +54,63 @@ const STORAGE_CHAR_KEY = 'bitdepth_character_v1';
 const STORAGE_LOC_KEY = 'bitdepth_location_v1';
 const STORAGE_TIME_KEY = 'bitdepth_time_v1';
 const STORAGE_SAVED_CRATE_KEY = 'bitdepth_saved_crate_v1';
+const STORAGE_LIKED_LOCAL_KEY = 'bitdepth_liked_local_v1';
+const STORAGE_EQ_KEY = 'bitdepth_tube_amp_eq_v1';
+const STORAGE_HELD_DRINK_KEY = 'bitdepth_held_drink_v1';
+
+const VALID_EQ_PRESETS = new Set<EqPresetId>([
+  'flat',
+  'tube-warm',
+  'vinyl-lofi',
+  'bass-boost',
+  'jazz-club',
+  'crisp-hifi',
+  'midnight',
+  'custom',
+]);
+
+function sanitizeEqBands(raw: unknown, fallback: EqBandGains): EqBandGains {
+  if (!Array.isArray(raw) || raw.length !== 5) return [...fallback] as EqBandGains;
+  const nums = raw.map((v, i) => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? v : fallback[i];
+    return Math.max(-12, Math.min(12, Math.round(n * 2) / 2));
+  });
+  return [nums[0], nums[1], nums[2], nums[3], nums[4]];
+}
+
+function loadSavedTubeAmpEq(): TubeAmpEqState {
+  try {
+    const raw = localStorage.getItem(STORAGE_EQ_KEY);
+    if (!raw) return DEFAULT_TUBE_AMP_EQ;
+    const parsed = JSON.parse(raw) as Partial<TubeAmpEqState>;
+    const presetId: EqPresetId =
+      typeof parsed.presetId === 'string' && VALID_EQ_PRESETS.has(parsed.presetId as EqPresetId)
+        ? (parsed.presetId as EqPresetId)
+        : DEFAULT_TUBE_AMP_EQ.presetId;
+    const bands = sanitizeEqBands(parsed.bands, DEFAULT_TUBE_AMP_EQ.bands);
+    const customBands = sanitizeEqBands(parsed.customBands, bands);
+    const tubeWarmth =
+      typeof parsed.tubeWarmth === 'number' && Number.isFinite(parsed.tubeWarmth)
+        ? Math.max(0, Math.min(100, Math.round(parsed.tubeWarmth)))
+        : DEFAULT_TUBE_AMP_EQ.tubeWarmth;
+    const customTubeWarmth =
+      typeof parsed.customTubeWarmth === 'number' && Number.isFinite(parsed.customTubeWarmth)
+        ? Math.max(0, Math.min(100, Math.round(parsed.customTubeWarmth)))
+        : tubeWarmth;
+    return {
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      presetId,
+      bands,
+      customBands,
+      tubeWarmth,
+      customTubeWarmth,
+      applyToAmbient:
+        typeof parsed.applyToAmbient === 'boolean' ? parsed.applyToAmbient : false,
+    };
+  } catch {
+    return DEFAULT_TUBE_AMP_EQ;
+  }
+}
 
 function loadSavedCrateAlbums(): SavedCrateAlbum[] {
   try {
@@ -54,6 +120,17 @@ function loadSavedCrateAlbums(): SavedCrateAlbum[] {
     return Array.isArray(parsed) ? (parsed as SavedCrateAlbum[]) : [];
   } catch {
     return [];
+  }
+}
+
+function loadLocalLikedTracks(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(STORAGE_LIKED_LOCAL_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
   }
 }
 
@@ -90,6 +167,36 @@ function loadSavedTimeOfDay(): TimeOfDay {
   return 'sunset';
 }
 
+function loadHeldDrink(): CraftedDrinkRecord | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_HELD_DRINK_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CraftedDrinkRecord>;
+    if (!parsed || typeof parsed.name !== 'string' || typeof parsed.base !== 'string') {
+      return null;
+    }
+    return {
+      id: typeof parsed.id === 'string' ? parsed.id : `drink-${Date.now()}`,
+      name: parsed.name,
+      base:
+        parsed.base === 'espresso' || parsed.base === 'tea' || parsed.base === 'hot-chocolate'
+          ? parsed.base
+          : 'espresso',
+      teaVariety: parsed.teaVariety,
+      espressoShots: typeof parsed.espressoShots === 'number' ? parsed.espressoShots : 1,
+      milk: parsed.milk ?? 'whole',
+      milkSteamed: Boolean(parsed.milkSteamed),
+      iced: Boolean(parsed.iced),
+      vessel: parsed.vessel === 'cafe-glass' ? 'cafe-glass' : 'ceramic-mug',
+      latteArt: parsed.latteArt ?? 'none',
+      toppings: Array.isArray(parsed.toppings) ? parsed.toppings : [],
+      createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [locationId, setLocationId] = useState<LocationId>(loadSavedLocation);
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>(loadSavedTimeOfDay);
@@ -111,8 +218,23 @@ export default function App() {
     startTrackIndex?: number;
   } | null>(null);
   const [localSavedCrate, setLocalSavedCrate] = useState<SavedCrateAlbum[]>(loadSavedCrateAlbums);
+  const [localLikedTracks, setLocalLikedTracks] =
+    useState<Record<string, boolean>>(loadLocalLikedTracks);
   const [savingToCrate, setSavingToCrate] = useState(false);
   const [needsSpotifyScopeReconnect, setNeedsSpotifyScopeReconnect] = useState(false);
+  const [heldDrink, setHeldDrink] = useState<CraftedDrinkRecord | null>(loadHeldDrink);
+
+  useEffect(() => {
+    try {
+      if (heldDrink) {
+        localStorage.setItem(STORAGE_HELD_DRINK_KEY, JSON.stringify(heldDrink));
+      } else {
+        localStorage.removeItem(STORAGE_HELD_DRINK_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [heldDrink]);
 
   const scene = SCENES[locationId];
 
@@ -121,14 +243,29 @@ export default function App() {
   const [ambientMuted, setAmbientMuted] = useState(false);
   const [ambientStarted, setAmbientStarted] = useState(false);
 
+  const [tubeAmpEq, setTubeAmpEq] = useState<TubeAmpEqState>(loadSavedTubeAmpEq);
+
   const [sceneProps, setSceneProps] = useState<ScenePropsState>({
     rainActive: false,
     lightsWarm: true,
     espressoBrewing: false,
     lanternLit: true,
-    ampWarm: false,
+    ampWarm: true,
     trainBoost: 0,
   });
+
+  // Sync Tube Amp EQ state directly to the unified application MasterAudioBus & localStorage
+  useEffect(() => {
+    masterAudioBus.applyEqState(tubeAmpEq);
+    setSceneProps((prev) =>
+      prev.ampWarm === tubeAmpEq.enabled ? prev : { ...prev, ampWarm: tubeAmpEq.enabled }
+    );
+    try {
+      localStorage.setItem(STORAGE_EQ_KEY, JSON.stringify(tubeAmpEq));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [tubeAmpEq]);
 
   const initialQueue = BUILTIN_LOFI_PLAYLISTS[0].tracks ?? [];
   const [queue, setQueue] = useState<TrackItem[]>(initialQueue);
@@ -220,7 +357,6 @@ export default function App() {
       }
     }
   });
-  const googleAuth = useGoogleAuth();
 
   const flashNotice = useCallback((msg: string) => {
     setSceneNotice(msg);
@@ -264,6 +400,21 @@ export default function App() {
       // ignore
     }
   }, [localSavedCrate]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LIKED_LOCAL_KEY, JSON.stringify(localLikedTracks));
+    } catch {
+      // ignore
+    }
+  }, [localLikedTracks]);
+
+  // Automatically check if the currently spinning Spotify song is already in the user's Liked Songs
+  useEffect(() => {
+    if (spotify.status?.connected && activeTrack?.source === 'spotify' && activeTrack.id) {
+      void spotify.checkLikedTracks([activeTrack.id]);
+    }
+  }, [spotify.status?.connected, activeTrack?.id, activeTrack?.source, spotify.checkLikedTracks]);
 
   // Reset reconnect banner once Spotify reconnects with updated scopes
   useEffect(() => {
@@ -312,6 +463,75 @@ export default function App() {
     }
     return set;
   }, [mergedSavedCrate]);
+
+  const likedTrackIds = useMemo<Record<string, boolean>>(
+    () => ({
+      ...localLikedTracks,
+      ...spotify.likedTrackMap,
+    }),
+    [localLikedTracks, spotify.likedTrackMap]
+  );
+
+  const isCurrentInCrate = useMemo(() => {
+    if (!activeTrack) return false;
+    const targetTitle = (activeTrack.album || activeTrack.title).toLowerCase();
+    const targetArtist = activeTrack.artist.toLowerCase();
+    const targetAlbumId = activeTrack.source === 'spotify' ? activeTrack.albumId ?? null : null;
+    const targetTrackId = activeTrack.source === 'spotify' ? activeTrack.id : null;
+    const requireSpotifySync =
+      activeTrack.source === 'spotify' && Boolean(spotify.status?.connected);
+
+    return mergedSavedCrate.some((item) => {
+      if (requireSpotifySync && !item.savedToSpotify) return false;
+      if (targetAlbumId && item.albumId) return item.albumId === targetAlbumId;
+      if (targetTrackId && item.trackId) return item.trackId === targetTrackId;
+      return (
+        item.title.toLowerCase() === targetTitle && item.artist.toLowerCase() === targetArtist
+      );
+    });
+  }, [activeTrack, mergedSavedCrate, spotify.status?.connected]);
+
+  const handleToggleLikeTrack = useCallback(
+    async (track: TrackItem) => {
+      soundscapeEngine.playLampClickSfx();
+      const currentlyLiked = Boolean(likedTrackIds[track.id]);
+
+      if (track.source === 'spotify') {
+        if (!spotify.status?.connected) {
+          flashNotice('Connect Spotify to like songs on your Spotify account');
+          if (spotify.status?.configured) {
+            void spotify.connect();
+          }
+          return;
+        }
+        const result = await spotify.toggleLikeSpotifyTrack(track.id, currentlyLiked);
+        if (result.ok) {
+          flashNotice(
+            result.liked
+              ? `Liked "${track.title}" on Spotify`
+              : `Removed "${track.title}" from Liked Songs`
+          );
+        } else if (result.needsReconnect) {
+          setNeedsSpotifyScopeReconnect(true);
+          flashNotice('Reconnect Spotify once to like or unlike songs');
+        } else if (result.error) {
+          flashNotice(result.error);
+        }
+        return;
+      }
+
+      setLocalLikedTracks((prev) => ({
+        ...prev,
+        [track.id]: !currentlyLiked,
+      }));
+      flashNotice(
+        !currentlyLiked
+          ? `Liked "${track.title}"`
+          : `Removed "${track.title}" from Liked Songs`
+      );
+    },
+    [flashNotice, likedTrackIds, spotify]
+  );
 
   const ensureAmbientStarted = useCallback(
     (levelsToUse: AmbientLevels) => {
@@ -559,6 +779,9 @@ export default function App() {
     }) => {
       setSavingToCrate(true);
       let syncedToSpotify = false;
+      let createdPlaylist = false;
+      let tracksAdded = 0;
+      let alreadyPresent = false;
       let resolvedAlbumId = entry.albumId;
 
       if (entry.isSpotify && spotify.status?.connected && (entry.albumId || entry.trackId)) {
@@ -568,13 +791,16 @@ export default function App() {
         });
         if (result.saved) {
           syncedToSpotify = true;
+          createdPlaylist = Boolean(result.createdPlaylist);
+          tracksAdded = result.tracksAdded ?? 0;
+          alreadyPresent = Boolean(result.alreadyPresent);
           if (result.albumId) {
             resolvedAlbumId = result.albumId;
           }
           setNeedsSpotifyScopeReconnect(false);
         } else if (result.needsReconnect) {
           setNeedsSpotifyScopeReconnect(true);
-          flashNotice('Added to crate — reconnect Spotify once to sync to your library');
+          flashNotice('Added to crate — reconnect Spotify once to save to Bitdepth Vinyl Crate');
         } else if (result.error) {
           flashNotice(result.error);
         }
@@ -614,7 +840,17 @@ export default function App() {
 
       setSavingToCrate(false);
       if (syncedToSpotify) {
-        flashNotice(`Saved "${entry.title}" to Crate & Spotify Library`);
+        if (createdPlaylist) {
+          flashNotice(
+            `Created "Bitdepth Vinyl Crate" on Spotify & saved "${entry.title}" (${tracksAdded} tracks)`
+          );
+        } else if (alreadyPresent) {
+          flashNotice(`"${entry.title}" is already in Bitdepth Vinyl Crate`);
+        } else {
+          flashNotice(
+            `Saved full album "${entry.title}" (${tracksAdded} tracks) to Bitdepth Vinyl Crate`
+          );
+        }
       } else if (!entry.isSpotify) {
         flashNotice(`Added "${entry.title}" to your Saved Crate`);
       } else if (!spotify.status?.connected) {
@@ -950,12 +1186,8 @@ export default function App() {
           });
           break;
         case 'brew-espresso':
-          soundscapeEngine.playEspressoSteamSfx();
-          setSceneProps((prev) => ({ ...prev, espressoBrewing: true }));
-          flashNotice(`${character.name} is pulling a fresh espresso behind the counter`);
-          window.setTimeout(() => {
-            setSceneProps((prev) => ({ ...prev, espressoBrewing: false }));
-          }, 15000);
+          soundscapeEngine.playLampClickSfx();
+          setActivePanel('barista');
           break;
         case 'sit-booth':
           soundscapeEngine.playLampClickSfx();
@@ -982,12 +1214,7 @@ export default function App() {
           break;
         case 'toggle-amp':
           soundscapeEngine.playLampClickSfx();
-          setSceneProps((prev) => {
-            const next = !prev.ampWarm;
-            lofiSynthEngine.setAmpWarmthBoost(next);
-            flashNotice(next ? 'Tube amp brightness boosted' : 'Tube amp mellow mode');
-            return { ...prev, ampWarm: next };
-          });
+          setActivePanel('tube-amp-eq');
           break;
       }
     },
@@ -1015,7 +1242,7 @@ export default function App() {
 
       if (e.key === 'Escape' && activePanel && activePanel !== 'record-crates') {
         setActivePanel(null);
-      } else if (e.code === 'Space' && !isTyping) {
+      } else if (e.code === 'Space' && !isTyping && activePanel !== 'telescope') {
         e.preventDefault();
         handleTogglePlay();
       }
@@ -1058,6 +1285,10 @@ export default function App() {
         ambientLevels={ambientLevels}
         ambientMaster={ambientMaster}
         ambientMuted={ambientMuted}
+        musicVolume={musicVolume}
+        musicMuted={musicMuted}
+        onChangeMusicVolume={handleMusicVolumeChange}
+        onToggleMusicMute={handleToggleMusicMute}
         onChangeAmbientChannel={handleChangeAmbientChannel}
         onChangeAmbientMaster={handleChangeAmbientMaster}
         onToggleAmbientMute={handleToggleAmbientMute}
@@ -1096,6 +1327,7 @@ export default function App() {
             handleBringAlbumToPlayer(carriedRecord.album, carriedRecord.tracks, 0);
           }
         }}
+        heldDrink={heldDrink}
       />
 
       {/* Floating Bottom-Center 16-Bit Media Player */}
@@ -1103,16 +1335,12 @@ export default function App() {
         track={activeTrack}
         isPlaying={isPlaying}
         progressMs={progressMs}
-        musicVolume={musicVolume}
-        musicMuted={musicMuted}
         queueCount={upNextQueue.length}
         onTogglePlay={handleTogglePlay}
         onPrev={handlePrevTrack}
         onNext={handleNextTrack}
         onEject={handleEjectRecord}
         onSeek={handleSeek}
-        onChangeVolume={handleMusicVolumeChange}
-        onToggleMusicMute={handleToggleMusicMute}
         onOpenVinylCrate={() => {
           setVinylInitialTab(spotify.status?.connected ? 'spotify' : 'originals');
           setActivePanel('vinyl');
@@ -1138,9 +1366,6 @@ export default function App() {
         sdkNotice={spotify.sdkNotice}
         spotifyLoading={spotify.loading}
         spotifyError={spotify.error}
-        googleAccount={googleAuth.account}
-        googleLoading={googleAuth.loading}
-        googleError={googleAuth.error}
         activeTrack={activeTrack}
         isPlaying={isPlaying}
         contextQueue={queue}
@@ -1159,11 +1384,26 @@ export default function App() {
         onDisconnectSpotify={() => void spotify.disconnect()}
         onSelectDevice={spotify.selectDevice}
         onRefreshDevices={() => void spotify.refreshDevices()}
-        onSignInGoogle={() => void googleAuth.signInWithGoogle()}
-        onSignOutGoogle={() => void googleAuth.signOutGoogle()}
         onLoadSpotifyTracks={spotify.loadPlaylistTracks}
         onLoadLikedTracks={spotify.loadLikedTracks}
         onSearchSpotify={spotify.searchTracks}
+        likedTrackIds={likedTrackIds}
+        likedVersion={spotify.likedVersion}
+        isCurrentInCrate={isCurrentInCrate}
+        savingToCrate={savingToCrate}
+        onToggleLikeTrack={(track) => void handleToggleLikeTrack(track)}
+        onCheckLikedTracks={(ids) => void spotify.checkLikedTracks(ids)}
+        onSaveCurrentToCrate={() => {
+          soundscapeEngine.playLampClickSfx();
+          handleSaveCurrentToCrate();
+        }}
+        onOpenSavedCrate={() => {
+          soundscapeEngine.playCrateFlipSfx();
+          if (spotify.status?.connected) {
+            void spotify.fetchSavedAlbums();
+          }
+          setActivePanel('saved-crate');
+        }}
       />
 
       <RecordCratesModal
@@ -1179,6 +1419,9 @@ export default function App() {
         onAddAlbumToQueue={handleAddTracksToQueue}
         onSaveAlbumToCrate={handleSaveDiscoveredAlbumToCrate}
         savedAlbumIds={savedAlbumIdSet}
+        likedTrackIds={likedTrackIds}
+        onToggleLikeTrack={(track) => void handleToggleLikeTrack(track)}
+        onCheckLikedTracks={(ids) => void spotify.checkLikedTracks(ids)}
       />
 
       <SavedCrateModal
@@ -1191,6 +1434,7 @@ export default function App() {
         savingToCrate={savingToCrate}
         needsSpotifyReconnect={needsSpotifyScopeReconnect}
         spotifyConnected={Boolean(spotify.status?.connected)}
+        cratePlaylistExists={spotify.cratePlaylistExists}
         onConnectSpotify={() => void spotify.connect()}
         onRefreshSpotifyAlbums={() => void spotify.fetchSavedAlbums()}
         onSaveCurrentToCrate={handleSaveCurrentToCrate}
@@ -1203,11 +1447,43 @@ export default function App() {
         onClose={() => setActivePanel(null)}
       />
 
+      <TubeAmpEqModal
+        open={activePanel === 'tube-amp-eq'}
+        onClose={() => setActivePanel(null)}
+        eqState={tubeAmpEq}
+        onChangeEq={setTubeAmpEq}
+        activeSource={activeTrack?.source ?? null}
+        isPlaying={isPlaying}
+      />
+
       <CharacterStudioDrawer
         open={activePanel === 'character'}
         onClose={() => setActivePanel(null)}
         profile={character}
         onChange={setCharacter}
+        isPlaying={isPlaying}
+        beatPulse={beatPulse}
+      />
+
+      <BaristaStudioDrawer
+        open={activePanel === 'barista'}
+        onClose={() => setActivePanel(null)}
+        heldDrink={heldDrink}
+        onClearHeldDrink={() => {
+          soundscapeEngine.playLampClickSfx();
+          setHeldDrink(null);
+          flashNotice(`${character.name} finished their drink`);
+        }}
+        onServeDrink={(drink) => {
+          setHeldDrink(drink);
+          setActivePanel(null);
+          setSceneProps((prev) => ({ ...prev, espressoBrewing: true }));
+          flashNotice(`${character.name} is now holding ${drink.name}!`);
+          window.setTimeout(() => {
+            setSceneProps((prev) => ({ ...prev, espressoBrewing: false }));
+          }, 9000);
+        }}
+        profile={character}
         isPlaying={isPlaying}
         beatPulse={beatPulse}
       />

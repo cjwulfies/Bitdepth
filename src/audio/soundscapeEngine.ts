@@ -1,4 +1,5 @@
 import type { AmbientChannelId, AmbientLevels } from '../types/bitdepth';
+import { masterAudioBus } from './masterAudioBus';
 
 class SoundscapeEngine {
   private ctx: AudioContext | null = null;
@@ -18,17 +19,20 @@ class SoundscapeEngine {
   private cricketInterval: number | null = null;
 
   private ensureContext(): AudioContext {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-    }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
-    }
-    return this.ctx;
+    const ctx = masterAudioBus.ensureContext();
+    this.ctx = ctx;
+    return ctx;
   }
 
-  private createNoiseBuffer(ctx: AudioContext, seconds: number, color: 'pink' | 'brown' | 'crackle'): AudioBuffer {
+  private getBusTarget(): AudioNode {
+    return masterAudioBus.getInputNode();
+  }
+
+  private createNoiseBuffer(
+    ctx: AudioContext,
+    seconds: number,
+    color: 'pink' | 'brown' | 'crackle'
+  ): AudioBuffer {
     const length = Math.floor(ctx.sampleRate * seconds);
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
@@ -42,20 +46,25 @@ class SoundscapeEngine {
         data[i] *= 3.2;
       }
     } else if (color === 'pink') {
-      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      let b0 = 0,
+        b1 = 0,
+        b2 = 0,
+        b3 = 0,
+        b4 = 0,
+        b5 = 0,
+        b6 = 0;
       for (let i = 0; i < length; i++) {
         const white = Math.random() * 2 - 1;
         b0 = 0.99886 * b0 + white * 0.0555179;
         b1 = 0.99332 * b1 + white * 0.0750759;
-        b2 = 0.96900 * b2 + white * 0.1538520;
-        b3 = 0.86650 * b3 + white * 0.3104856;
-        b4 = 0.55000 * b4 + white * 0.5329522;
-        b5 = -0.7616 * b5 - white * 0.0168980;
+        b2 = 0.969 * b2 + white * 0.153852;
+        b3 = 0.8665 * b3 + white * 0.3104856;
+        b4 = 0.55 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.016898;
         data[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.08;
         b6 = white * 0.115926;
       }
     } else {
-      // Subtle vinyl dust crackle & warm surface floor
       for (let i = 0; i < length; i++) {
         let sample = (Math.random() * 2 - 1) * 0.012;
         const r = Math.random();
@@ -85,7 +94,8 @@ class SoundscapeEngine {
     this.isStarted = true;
     this.masterGain = ctx.createGain();
     this.masterGain.gain.value = this.isMuted ? 0 : masterVol;
-    this.masterGain.connect(ctx.destination);
+    // Feed all ambient channels into the unified app MasterAudioBus
+    this.masterGain.connect(this.getBusTarget());
 
     const pinkBuf = this.createNoiseBuffer(ctx, 4, 'pink');
     const brownBuf = this.createNoiseBuffer(ctx, 4, 'brown');
@@ -107,7 +117,7 @@ class SoundscapeEngine {
     rainSrc.start();
     this.channelGains.rain = rainGain;
 
-    // 2. Evening Breeze (LFO modulated bandpass)
+    // 2. Evening Breeze
     const windSrc = ctx.createBufferSource();
     windSrc.buffer = pinkBuf;
     windSrc.loop = true;
@@ -140,7 +150,7 @@ class SoundscapeEngine {
     citySrc.start();
     this.channelGains.cityHum = cityGain;
 
-    // 4. Café Murmur (warm mid-band modulated room tone)
+    // 4. Café Murmur
     const chatterSrc = ctx.createBufferSource();
     chatterSrc.buffer = pinkBuf;
     chatterSrc.loop = true;
@@ -173,7 +183,7 @@ class SoundscapeEngine {
     crackleSrc.start();
     this.channelGains.vinylCrackle = crackleGain;
 
-    // 6. Hill Crickets (soft rhythmic harmonic pulses)
+    // 6. Hill Crickets
     const cricketGain = ctx.createGain();
     cricketGain.gain.value = 0;
     cricketGain.connect(this.masterGain);
@@ -242,7 +252,7 @@ class SoundscapeEngine {
     this.setMasterVolume(this.masterVolume);
   }
 
-  // --- Cozy Synthesized One-Shot Sound Effects ---
+  // --- Cozy Synthesized One-Shot Sound Effects (routed through unified MasterAudioBus) ---
 
   public playVinylDropSfx(): void {
     const ctx = this.ensureContext();
@@ -254,7 +264,7 @@ class SoundscapeEngine {
     osc.frequency.exponentialRampToValueAtTime(42, now + 0.12);
     gain.gain.setValueAtTime(0.16, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(this.getBusTarget());
     osc.start(now);
     osc.stop(now + 0.17);
   }
@@ -262,7 +272,6 @@ class SoundscapeEngine {
   public playCrateFlipSfx(): void {
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
-    // Soft cardboard sleeve flick + subtle wooden knock
     const len = Math.floor(ctx.sampleRate * 0.045);
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = buf.getChannelData(0);
@@ -279,7 +288,7 @@ class SoundscapeEngine {
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.14, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
-    noise.connect(bp).connect(gain).connect(ctx.destination);
+    noise.connect(bp).connect(gain).connect(this.getBusTarget());
     noise.start(now);
   }
 
@@ -293,7 +302,7 @@ class SoundscapeEngine {
     osc.frequency.exponentialRampToValueAtTime(280, now + 0.045);
     gain.gain.setValueAtTime(0.11, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(this.getBusTarget());
     osc.start(now);
     osc.stop(now + 0.06);
   }
@@ -308,7 +317,7 @@ class SoundscapeEngine {
       osc.frequency.setValueAtTime(freq, now + idx * 0.055);
       gain.gain.setValueAtTime(0.07, now + idx * 0.055);
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.09);
-      osc.connect(gain).connect(ctx.destination);
+      osc.connect(gain).connect(this.getBusTarget());
       osc.start(now + idx * 0.055);
       osc.stop(now + idx * 0.055 + 0.1);
     });
@@ -329,7 +338,7 @@ class SoundscapeEngine {
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(0.14, now + 0.18);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 1.35);
-    src.connect(bp).connect(gain).connect(ctx.destination);
+    src.connect(bp).connect(gain).connect(this.getBusTarget());
     src.start(now);
     src.stop(now + 1.4);
   }
@@ -347,19 +356,132 @@ class SoundscapeEngine {
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(0.24, now + 0.65);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 2.15);
-    src.connect(lp).connect(gain).connect(ctx.destination);
+    src.connect(lp).connect(gain).connect(this.getBusTarget());
     src.start(now);
     src.stop(now + 2.2);
+  }
+
+  public playBeanGrindSfx(): void {
+    const ctx = this.ensureContext();
+    const now = ctx.currentTime;
+    const dur = 0.72;
+    // Rhythmic burr grinder buzz + crunchy bean granules
+    const osc = ctx.createOscillator();
+    const oscGain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(118, now);
+    osc.frequency.linearRampToValueAtTime(142, now + 0.14);
+    osc.frequency.linearRampToValueAtTime(126, now + dur);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 540;
+    oscGain.gain.setValueAtTime(0.001, now);
+    oscGain.gain.linearRampToValueAtTime(0.085, now + 0.08);
+    oscGain.gain.setValueAtTime(0.08, now + dur - 0.14);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(lp).connect(oscGain).connect(this.getBusTarget());
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+
+    const buf = this.createNoiseBuffer(ctx, dur, 'crackle');
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1450;
+    bp.Q.value = 1.1;
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.26, now + 0.06);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(bp).connect(nGain).connect(this.getBusTarget());
+    src.start(now);
+    src.stop(now + dur + 0.02);
+  }
+
+  public playLiquidPourSfx(): void {
+    const ctx = this.ensureContext();
+    const now = ctx.currentTime;
+    const dur = 0.85;
+    const buf = this.createNoiseBuffer(ctx, dur, 'pink');
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(620, now);
+    bp.frequency.exponentialRampToValueAtTime(1280, now + dur);
+    bp.Q.value = 2.4;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.18, now + 0.1);
+    gain.gain.setValueAtTime(0.16, now + dur - 0.18);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(bp).connect(gain).connect(this.getBusTarget());
+    src.start(now);
+    src.stop(now + dur + 0.03);
+  }
+
+  public playMilkSteamSfx(): void {
+    const ctx = this.ensureContext();
+    const now = ctx.currentTime;
+    const dur = 1.05;
+    const buf = this.createNoiseBuffer(ctx, dur, 'pink');
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(2400, now);
+    bp.frequency.exponentialRampToValueAtTime(1550, now + dur);
+    bp.Q.value = 1.4;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.15, now + 0.12);
+    gain.gain.setValueAtTime(0.13, now + dur - 0.22);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(bp).connect(gain).connect(this.getBusTarget());
+    src.start(now);
+    src.stop(now + dur + 0.03);
+  }
+
+  public playToppingSprinkleSfx(): void {
+    const ctx = this.ensureContext();
+    const now = ctx.currentTime;
+    [740, 980, 1240].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.045);
+      gain.gain.setValueAtTime(0.06, now + idx * 0.045);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.045 + 0.075);
+      osc.connect(gain).connect(this.getBusTarget());
+      osc.start(now + idx * 0.045);
+      osc.stop(now + idx * 0.045 + 0.085);
+    });
+  }
+
+  public playCupServeSfx(): void {
+    const ctx = this.ensureContext();
+    const now = ctx.currentTime;
+    // Cozy 16-bit SNES café ding + warm major triad chime
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.065);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.065);
+      gain.gain.linearRampToValueAtTime(0.09, now + idx * 0.065 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.065 + 0.24);
+      osc.connect(gain).connect(this.getBusTarget());
+      osc.start(now + idx * 0.065);
+      osc.stop(now + idx * 0.065 + 0.26);
+    });
   }
 
   public dispose(): void {
     if (this.cricketInterval !== null) {
       window.clearInterval(this.cricketInterval);
       this.cricketInterval = null;
-    }
-    if (this.ctx) {
-      void this.ctx.close();
-      this.ctx = null;
     }
     this.isStarted = false;
   }

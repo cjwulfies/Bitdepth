@@ -18,6 +18,7 @@ interface SavedCrateModalProps {
   savingToCrate: boolean;
   needsSpotifyReconnect: boolean;
   spotifyConnected: boolean;
+  cratePlaylistExists: boolean;
   onConnectSpotify: () => void;
   onRefreshSpotifyAlbums: () => void;
   onSaveCurrentToCrate: () => void;
@@ -93,6 +94,7 @@ export function SavedCrateModal({
   savingToCrate,
   needsSpotifyReconnect,
   spotifyConnected,
+  cratePlaylistExists,
   onConnectSpotify,
   onRefreshSpotifyAlbums,
   onSaveCurrentToCrate,
@@ -133,9 +135,11 @@ export function SavedCrateModal({
   const candidateTrackId = !carriedAlbum && activeTrack?.source === 'spotify' ? activeTrack.id : null;
   const candidateIsSpotify = Boolean(carriedAlbum || activeTrack?.source === 'spotify');
 
+  const requireSpotifySync = candidateIsSpotify && spotifyConnected;
   const alreadySaved = Boolean(
     candidateTitle &&
       savedAlbums.some((item) => {
+        if (requireSpotifySync && !item.savedToSpotify) return false;
         if (candidateAlbumId && item.albumId) return item.albumId === candidateAlbumId;
         if (candidateTrackId && item.trackId) return item.trackId === candidateTrackId;
         return (
@@ -160,7 +164,7 @@ export function SavedCrateModal({
         {/* Perched 16-bit Header Tab */}
         <div className="absolute -top-5 left-1/2 -translate-x-1/2 px-6 py-1.5 pixel-header-tab font-pixel text-xs sm:text-sm font-bold tracking-[0.14em] uppercase whitespace-nowrap flex items-center gap-2">
           <PixelCrateIcon />
-          <span>Counter Saved Crate</span>
+          <span>Bitdepth Vinyl Crate</span>
         </div>
 
         {/* Stepped Pixel Close Button */}
@@ -259,11 +263,11 @@ export function SavedCrateModal({
                   <PixelHeartGlyph filled />
                   <span>
                     {savingToCrate
-                      ? 'Saving…'
+                      ? 'Saving Full LP…'
                       : alreadySaved
-                        ? 'In Your Crate ✓'
+                        ? 'In Bitdepth Crate ✓'
                         : candidateIsSpotify && spotifyConnected
-                          ? 'Add to Crate & Spotify'
+                          ? 'Save Full Album to Crate'
                           : 'Add to Saved Crate'}
                   </span>
                 </button>
@@ -274,7 +278,7 @@ export function SavedCrateModal({
               <div className="flex items-center gap-2.5">
                 <PixelCrateIcon />
                 <p className="font-pixel text-[10px] sm:text-xs text-[#5C2A11] leading-snug">
-                  Spin any album on the turntable or dig in the crates, then drop favorites here to save them to Spotify.
+                  Spin any album or dig in the crates — saving creates a Spotify playlist called &ldquo;Bitdepth Vinyl Crate&rdquo; once and saves every track of each album into it.
                 </p>
               </div>
             </div>
@@ -292,8 +296,8 @@ export function SavedCrateModal({
           >
             <span className="font-pixel text-[10px] text-[#5C2A11]">
               {needsSpotifyReconnect
-                ? 'Reconnect Spotify once to enable saving & removing albums in your Spotify library.'
-                : 'Connect Spotify to automatically save crate picks directly into your Spotify library.'}
+                ? 'Reconnect Spotify once to allow creating and saving full albums into "Bitdepth Vinyl Crate".'
+                : 'Connect Spotify to automatically create "Bitdepth Vinyl Crate" and save full albums into it.'}
             </span>
             <button
               type="button"
@@ -312,10 +316,26 @@ export function SavedCrateModal({
         )}
 
         {/* Wooden Tabletop Crate Header Bar */}
-        <div className="flex items-center justify-between gap-2 mb-2">
-          <span className="font-pixel text-[10px] sm:text-xs font-bold uppercase tracking-wider text-[#5C2A11]">
-            Your Saved Vinyls ({savedAlbums.length})
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-pixel text-[10px] sm:text-xs font-bold uppercase tracking-wider text-[#5C2A11]">
+              Saved Albums ({savedAlbums.length})
+            </span>
+            {spotifyConnected && (
+              <span
+                className="px-2 py-0.5 font-pixel text-[9px] font-bold uppercase"
+                style={{
+                  backgroundColor: cratePlaylistExists ? '#6CC48E' : '#F3D2AB',
+                  color: '#2A1308',
+                  border: '2px solid #36180A',
+                }}
+              >
+                {cratePlaylistExists
+                  ? 'Spotify: Bitdepth Vinyl Crate ✓'
+                  : 'Creates "Bitdepth Vinyl Crate" on first save'}
+              </span>
+            )}
+          </div>
           {spotifyConnected && (
             <button
               type="button"
@@ -327,7 +347,7 @@ export function SavedCrateModal({
               className="inline-flex items-center gap-1.5 px-2.5 py-1 pixel-chip-btn font-pixel text-[10px] font-bold uppercase cursor-pointer disabled:opacity-50"
             >
               <PixelResetGlyph />
-              <span>{loadingSpotifyAlbums ? 'Syncing…' : 'Sync Spotify'}</span>
+              <span>{loadingSpotifyAlbums ? 'Syncing…' : 'Sync Crate'}</span>
             </button>
           )}
         </div>

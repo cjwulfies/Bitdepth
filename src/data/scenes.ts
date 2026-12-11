@@ -13,9 +13,9 @@ import hilltopMidnightImg from '../assets/images/scene_hilltop_midnight_clean_v4
 import coffeeShopDayImg from '../assets/images/scene_coffee_shop_day_noturntable.jpg';
 import coffeeShopSunsetImg from '../assets/images/scene_coffee_shop_sunset_noturntable.jpg';
 import coffeeShopMidnightImg from '../assets/images/scene_coffee_shop_midnight_noturntable.jpg';
-import recordStoreDayImg from '../assets/images/scene_record_store_day_clean_v3.jpg';
-import recordStoreSunsetImg from '../assets/images/scene_record_store_sunset_clean_v3.jpg';
-import recordStoreMidnightImg from '../assets/images/scene_record_store_midnight_clean_v3.jpg';
+import recordStoreDayImg from '../assets/images/scene_record_store_day_clean_v4.jpg';
+import recordStoreSunsetImg from '../assets/images/scene_record_store_sunset_clean_v4.jpg';
+import recordStoreMidnightImg from '../assets/images/scene_record_store_midnight_clean_v4.jpg';
 
 export const DEFAULT_CHARACTER: CharacterProfile = {
   name: 'Milo',
@@ -447,7 +447,7 @@ export const SCENES: Record<LocationId, SceneConfig> = {
     hotspots: [
       {
         id: 'cafe-espresso',
-        label: 'Brew Espresso Behind Counter',
+        label: 'Barista Espresso Machine',
         action: 'brew-espresso',
         x: 0,
         y: 43,
@@ -739,35 +739,6 @@ export const SCENES: Record<LocationId, SceneConfig> = {
         },
       },
       {
-        id: 'store-saved-crate',
-        label: 'Saved Vinyl Crate',
-        action: 'open-saved-crate',
-        x: 70,
-        y: 38,
-        w: 13,
-        h: 21,
-        outlinePolygons: [
-          [
-            [72.7, 38.9],
-            [81.4, 42.4],
-            [82.4, 46.0],
-            [82.4, 57.8],
-            [73.5, 57.8],
-            [70.6, 51.6],
-            [70.6, 43.8],
-          ],
-        ],
-        interactTarget: {
-          x: 60,
-          y: 80,
-          facingLeft: false,
-          activity: 'crates',
-          scaleMultiplier: 0.92,
-          actionDelayMs: 420,
-          activityDurationMs: 2000,
-        },
-      },
-      {
         id: 'store-turntable',
         label: 'Listening Turntable',
         action: 'open-turntable',
@@ -801,6 +772,35 @@ export const SCENES: Record<LocationId, SceneConfig> = {
         },
       },
       {
+        id: 'store-saved-crate',
+        label: 'Saved Vinyl Crate',
+        action: 'open-saved-crate',
+        x: 69,
+        y: 38,
+        w: 13,
+        h: 20,
+        outlinePolygons: [
+          [
+            [72.7, 38.9],
+            [81.4, 42.4],
+            [82.4, 46.0],
+            [82.4, 57.8],
+            [73.5, 57.8],
+            [70.6, 51.6],
+            [70.6, 43.8],
+          ],
+        ],
+        interactTarget: {
+          x: 60,
+          y: 80,
+          facingLeft: false,
+          activity: 'crates',
+          scaleMultiplier: 0.92,
+          actionDelayMs: 420,
+          activityDurationMs: 2000,
+        },
+      },
+      {
         id: 'store-lamp',
         label: 'Toggle String Lights',
         action: 'toggle-lights',
@@ -821,7 +821,7 @@ export const SCENES: Record<LocationId, SceneConfig> = {
       },
       {
         id: 'store-amp',
-        label: 'Tube Amp Warmth',
+        label: 'Tube Amp EQ',
         action: 'toggle-amp',
         x: 87,
         y: 19,

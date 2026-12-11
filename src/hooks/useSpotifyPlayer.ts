@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { masterAudioBus } from '../audio/masterAudioBus';
 import type {
   CrateGenreId,
   PlaylistItem,
@@ -85,6 +86,10 @@ export function useSpotifyPlayer(
   const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
   const [savedAlbums, setSavedAlbums] = useState<SavedCrateAlbum[]>([]);
   const [savedAlbumsLoading, setSavedAlbumsLoading] = useState(false);
+  const [cratePlaylistExists, setCratePlaylistExists] = useState(false);
+  const [cratePlaylistUrl, setCratePlaylistUrl] = useState<string | null>(null);
+  const [likedTrackMap, setLikedTrackMap] = useState<Record<string, boolean>>({});
+  const [likedVersion, setLikedVersion] = useState(0);
   const [devices, setDevices] = useState<SpotifyDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -167,9 +172,15 @@ export function useSpotifyPlayer(
         credentials: 'include',
       });
       if (!res.ok) return [];
-      const data = (await res.json()) as { albums?: SavedCrateAlbum[] };
+      const data = (await res.json()) as {
+        albums?: SavedCrateAlbum[];
+        playlistExists?: boolean;
+        playlistUrl?: string | null;
+      };
       const list = data.albums || [];
       setSavedAlbums(list);
+      setCratePlaylistExists(Boolean(data.playlistExists));
+      setCratePlaylistUrl(data.playlistUrl ?? null);
       return list;
     } catch {
       return [];
@@ -194,6 +205,9 @@ export function useSpotifyPlayer(
       } else {
         setPlaylists([]);
         setSavedAlbums([]);
+        setCratePlaylistExists(false);
+        setCratePlaylistUrl(null);
+        setLikedTrackMap({});
         setDevices([]);
       }
     } catch {
@@ -383,6 +397,9 @@ export function useSpotifyPlayer(
     setSdkNotice(null);
     setPlaylists([]);
     setSavedAlbums([]);
+    setCratePlaylistExists(false);
+    setCratePlaylistUrl(null);
+    setLikedTrackMap({});
     setDevices([]);
     setStatus((prev) => (prev ? { ...prev, connected: false, user: null } : null));
   }, [authHeaders]);
@@ -417,8 +434,98 @@ export function useSpotifyPlayer(
     if (!res.ok) {
       throw new Error(data.error || 'Could not load Liked Songs.');
     }
-    return mapRawTracks(data.tracks || []);
+    const mapped = mapRawTracks(data.tracks || []);
+    setLikedTrackMap((prev) => {
+      const next = { ...prev };
+      for (const trk of mapped) {
+        next[trk.id] = true;
+      }
+      return next;
+    });
+    return mapped;
   }, [authHeaders]);
+
+  const checkLikedTracks = useCallback(
+    async (trackIds: string[]): Promise<void> => {
+      const unique = Array.from(new Set(trackIds.filter(Boolean)));
+      if (unique.length === 0) return;
+
+      for (let i = 0; i < unique.length; i += 40) {
+        const batch = unique.slice(i, i + 40);
+        try {
+          const res = await fetch(
+            `/api/spotify/liked/contains?ids=${encodeURIComponent(batch.join(','))}`,
+            {
+              headers: authHeaders(),
+              credentials: 'include',
+            }
+          );
+          if (!res.ok) continue;
+          const data = (await res.json()) as { liked?: Record<string, boolean> };
+          if (data.liked) {
+            setLikedTrackMap((prev) => ({ ...prev, ...data.liked }));
+          }
+        } catch {
+          // ignore transient checks
+        }
+      }
+    },
+    [authHeaders]
+  );
+
+  const toggleLikeSpotifyTrack = useCallback(
+    async (
+      trackId: string,
+      currentlyLiked: boolean
+    ): Promise<{
+      ok: boolean;
+      liked: boolean;
+      needsReconnect?: boolean;
+      error?: string;
+    }> => {
+      const targetLiked = !currentlyLiked;
+      setLikedTrackMap((prev) => ({ ...prev, [trackId]: targetLiked }));
+
+      try {
+        const res = await fetch('/api/spotify/liked', {
+          method: targetLiked ? 'PUT' : 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+          },
+          credentials: 'include',
+          body: JSON.stringify({ trackId }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          liked?: boolean;
+          needsReconnect?: boolean;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          setLikedTrackMap((prev) => ({ ...prev, [trackId]: currentlyLiked }));
+          return {
+            ok: false,
+            liked: currentlyLiked,
+            needsReconnect: Boolean(data.needsReconnect),
+            error: data.error || 'Could not update your Spotify Liked Songs.',
+          };
+        }
+
+        setLikedVersion((v) => v + 1);
+        return { ok: true, liked: targetLiked };
+      } catch {
+        setLikedTrackMap((prev) => ({ ...prev, [trackId]: currentlyLiked }));
+        return {
+          ok: false,
+          liked: currentlyLiked,
+          error: 'Could not reach Spotify right now.',
+        };
+      }
+    },
+    [authHeaders]
+  );
 
   const searchTracks = useCallback(
     async (query: string): Promise<TrackItem[]> => {
@@ -489,6 +596,11 @@ export function useSpotifyPlayer(
       saved: boolean;
       target?: 'album' | 'track';
       albumId?: string | null;
+      createdPlaylist?: boolean;
+      playlistName?: string;
+      playlistUrl?: string | null;
+      tracksAdded?: number;
+      alreadyPresent?: boolean;
       needsReconnect?: boolean;
       error?: string;
     }> => {
@@ -509,6 +621,11 @@ export function useSpotifyPlayer(
           saved?: boolean;
           target?: 'album' | 'track';
           albumId?: string | null;
+          createdPlaylist?: boolean;
+          playlistName?: string;
+          playlistUrl?: string | null;
+          tracksAdded?: number;
+          alreadyPresent?: boolean;
           needsReconnect?: boolean;
           error?: string;
         };
@@ -516,14 +633,26 @@ export function useSpotifyPlayer(
           return {
             saved: false,
             needsReconnect: Boolean(data.needsReconnect),
-            error: data.error || 'Could not save to your Spotify library.',
+            error: data.error || 'Could not save to Bitdepth Vinyl Crate on Spotify.',
           };
+        }
+        setCratePlaylistExists(true);
+        if (data.playlistUrl) {
+          setCratePlaylistUrl(data.playlistUrl);
+        }
+        if (data.createdPlaylist) {
+          void fetchPlaylists();
         }
         void fetchSavedAlbums();
         return {
           saved: true,
           target: data.target,
           albumId: data.albumId ?? payload.albumId ?? null,
+          createdPlaylist: Boolean(data.createdPlaylist),
+          playlistName: data.playlistName,
+          playlistUrl: data.playlistUrl ?? null,
+          tracksAdded: data.tracksAdded ?? 0,
+          alreadyPresent: Boolean(data.alreadyPresent),
         };
       } catch {
         return {
@@ -532,7 +661,7 @@ export function useSpotifyPlayer(
         };
       }
     },
-    [authHeaders, fetchSavedAlbums]
+    [authHeaders, fetchPlaylists, fetchSavedAlbums]
   );
 
   const removeFromSpotifyLibrary = useCallback(
@@ -644,17 +773,31 @@ export function useSpotifyPlayer(
 
         // Only fall back to 30s preview if full-song Spotify Connect/SDK playback failed
         if (track.previewUrl) {
-          const audio = new Audio(track.previewUrl);
-          audio.volume = volume;
-          previewAudioRef.current = audio;
-          try {
-            await audio.play();
+          const playPreview = async (attachToBus: boolean): Promise<boolean> => {
+            const audio = new Audio();
+            if (attachToBus) {
+              audio.crossOrigin = 'anonymous';
+            }
+            audio.src = track.previewUrl!;
+            audio.volume = volume;
+            if (attachToBus) {
+              masterAudioBus.connectMediaElement(audio);
+            }
+            previewAudioRef.current = audio;
+            try {
+              await audio.play();
+              return true;
+            } catch {
+              audio.pause();
+              return false;
+            }
+          };
+
+          if ((await playPreview(true)) || (await playPreview(false))) {
             return {
               played: true,
               notice: 'Playing preview — open Spotify or select a device for full song',
             };
-          } catch {
-            // fall through to error
           }
         }
 
@@ -758,6 +901,10 @@ export function useSpotifyPlayer(
     playlists,
     savedAlbums,
     savedAlbumsLoading,
+    cratePlaylistExists,
+    cratePlaylistUrl,
+    likedTrackMap,
+    likedVersion,
     devices,
     sdkReady,
     sdkDeviceId,
@@ -771,6 +918,8 @@ export function useSpotifyPlayer(
     disconnect,
     loadPlaylistTracks,
     loadLikedTracks,
+    checkLikedTracks,
+    toggleLikeSpotifyTrack,
     searchTracks,
     loadGenreCrateAlbums,
     loadAlbumTracks,

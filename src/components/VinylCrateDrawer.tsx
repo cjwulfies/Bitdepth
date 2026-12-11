@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { GoogleAccountState } from '../hooks/useGoogleAuth';
 import type { SpotifyDeviceInfo } from '../hooks/useSpotifyPlayer';
 import type {
   PlaylistItem,
@@ -11,6 +10,7 @@ import type {
 import { PixelAlbumCover } from './PixelAlbumCover';
 import {
   PixelCloseGlyph,
+  PixelCrateGlyph,
   PixelHeartGlyph,
   PixelNextGlyph,
   PixelPauseGlyph,
@@ -40,9 +40,6 @@ interface VinylCrateDrawerProps {
   sdkNotice: string | null;
   spotifyLoading: boolean;
   spotifyError: string | null;
-  googleAccount: GoogleAccountState | null;
-  googleLoading: boolean;
-  googleError: string | null;
   activeTrack: TrackItem | null;
   isPlaying: boolean;
   contextQueue: TrackItem[];
@@ -61,11 +58,17 @@ interface VinylCrateDrawerProps {
   onDisconnectSpotify: () => void;
   onSelectDevice: (deviceId: string) => void;
   onRefreshDevices: () => void;
-  onSignInGoogle: () => void;
-  onSignOutGoogle: () => void;
   onLoadSpotifyTracks: (playlistId: string) => Promise<TrackItem[]>;
   onLoadLikedTracks: () => Promise<TrackItem[]>;
   onSearchSpotify: (query: string) => Promise<TrackItem[]>;
+  likedTrackIds: Record<string, boolean>;
+  likedVersion: number;
+  isCurrentInCrate: boolean;
+  savingToCrate: boolean;
+  onToggleLikeTrack: (track: TrackItem) => void;
+  onCheckLikedTracks: (trackIds: string[]) => void;
+  onSaveCurrentToCrate: () => void;
+  onOpenSavedCrate: () => void;
 }
 
 function formatMs(ms: number): string {
@@ -89,9 +92,6 @@ export function VinylCrateDrawer({
   sdkNotice,
   spotifyLoading,
   spotifyError,
-  googleAccount,
-  googleLoading,
-  googleError,
   activeTrack,
   isPlaying,
   contextQueue,
@@ -110,11 +110,17 @@ export function VinylCrateDrawer({
   onDisconnectSpotify,
   onSelectDevice,
   onRefreshDevices,
-  onSignInGoogle,
-  onSignOutGoogle,
   onLoadSpotifyTracks,
   onLoadLikedTracks,
   onSearchSpotify,
+  likedTrackIds,
+  likedVersion,
+  isCurrentInCrate,
+  savingToCrate,
+  onToggleLikeTrack,
+  onCheckLikedTracks,
+  onSaveCurrentToCrate,
+  onOpenSavedCrate,
 }: VinylCrateDrawerProps) {
   const [activeTab, setActiveTab] = useState<CrateTab>(
     initialTab === 'queue'
@@ -176,6 +182,14 @@ export function VinylCrateDrawer({
     }
   }, [open, activeTab, spotifyStatus?.connected, likedTracks, likedLoading, onLoadLikedTracks]);
 
+  // Reload Liked Songs tab whenever the user likes or unlikes a song anywhere in Bitdepth
+  useEffect(() => {
+    if (likedVersion > 0 && likedTracks !== null) {
+      setLikedTracks(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [likedVersion]);
+
   if (!open) return null;
 
   const selectedOriginalsPlaylist =
@@ -191,6 +205,9 @@ export function VinylCrateDrawer({
     try {
       const tracks = await onLoadSpotifyTracks(pl.id);
       setPlaylistTracksMap((prev) => ({ ...prev, [pl.id]: tracks }));
+      if (spotifyStatus?.connected) {
+        onCheckLikedTracks(tracks.filter((t) => t.source === 'spotify').map((t) => t.id));
+      }
     } catch (err) {
       setPlaylistError(err instanceof Error ? err.message : 'Failed to load playlist tracks.');
     } finally {
@@ -208,6 +225,9 @@ export function VinylCrateDrawer({
     try {
       const results = await onSearchSpotify(trimmed);
       setSearchResults(results);
+      if (spotifyStatus?.connected) {
+        onCheckLikedTracks(results.filter((t) => t.source === 'spotify').map((t) => t.id));
+      }
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Spotify search failed.');
     } finally {
@@ -301,6 +321,31 @@ export function VinylCrateDrawer({
           </span>
         </button>
 
+        {/* Crisp 16-bit Like Song button */}
+        <button
+          type="button"
+          onClick={() => onToggleLikeTrack(track)}
+          title={
+            likedTrackIds[track.id]
+              ? `Remove "${track.title}" from Liked Songs`
+              : `Like "${track.title}"`
+          }
+          aria-label={
+            likedTrackIds[track.id] ? `Unlike ${track.title}` : `Like ${track.title}`
+          }
+          aria-pressed={Boolean(likedTrackIds[track.id])}
+          className="w-10 flex items-center justify-center shrink-0 cursor-pointer active:translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#36180A]"
+          style={{
+            backgroundColor: likedTrackIds[track.id] ? '#F7C072' : '#FDE2C4',
+            border: '3px solid #36180A',
+            boxShadow: likedTrackIds[track.id]
+              ? 'inset 0 2px 0 0 #FFD79A, inset 0 -2px 0 0 #C87F2D, 0 3px 0 0 rgba(54, 24, 10, 0.28)'
+              : 'inset 0 2px 0 0 #FFF2E0, inset 0 -2px 0 0 #DFB484, 0 3px 0 0 rgba(54, 24, 10, 0.28)',
+          }}
+        >
+          <PixelHeartGlyph filled={Boolean(likedTrackIds[track.id])} size={16} />
+        </button>
+
         {/* Crisp 16-bit Add to Queue button */}
         <button
           type="button"
@@ -336,10 +381,8 @@ export function VinylCrateDrawer({
           Link Your Spotify Account
         </h3>
         <p className="text-xs leading-relaxed text-[#5C2A11]">
-          Sign in with Spotify (or choose{' '}
-          <strong className="text-[#2A1308] font-bold">Continue with Google</strong> inside the
-          Spotify window) to search Spotify, browse playlists &amp; Liked Songs, queue tracks, and
-          spin full-length records.
+          Sign in with Spotify to search Spotify, browse playlists &amp; Liked Songs, queue tracks,
+          and spin full-length records.
         </p>
         {spotifyError && <p className="text-xs font-bold text-[#A6341E]">{spotifyError}</p>}
         <button
@@ -356,72 +399,6 @@ export function VinylCrateDrawer({
         >
           Sign In with Spotify
         </button>
-      </div>
-
-      <div
-        className="p-4 space-y-3"
-        style={{
-          backgroundColor: '#F3D2AB',
-          border: '3px solid #36180A',
-          boxShadow: 'inset 0 2px 0 0 #FFEBD0, inset 0 -2px 0 0 #D8A772',
-        }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="font-pixel text-xs font-bold uppercase text-[#2A1308]">
-            Google Account Sign-In
-          </h3>
-          {googleAccount && (
-            <button
-              type="button"
-              onClick={onSignOutGoogle}
-              className="font-pixel text-[10px] font-bold uppercase text-[#7C3C18] hover:text-[#36180A] cursor-pointer"
-            >
-              Sign out
-            </button>
-          )}
-        </div>
-
-        {googleAccount ? (
-          <div className="flex items-center gap-3">
-            {googleAccount.photoUrl && (
-              <img
-                src={googleAccount.photoUrl}
-                alt={googleAccount.displayName}
-                referrerPolicy="no-referrer"
-                className="w-9 h-9 object-cover pixel-art"
-                style={{ border: '2px solid #36180A' }}
-              />
-            )}
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2A1308] truncate">
-                {googleAccount.displayName}
-              </p>
-              <p className="text-xs text-[#5C2A11] truncate">{googleAccount.email}</p>
-            </div>
-          </div>
-        ) : (
-          <>
-            <p className="text-xs leading-relaxed text-[#5C2A11]">
-              Sign into Bitdepth with Google SSO via popup.
-            </p>
-            {googleError && <p className="text-xs font-bold text-[#A6341E]">{googleError}</p>}
-            <button
-              type="button"
-              disabled={googleLoading}
-              onClick={onSignInGoogle}
-              className="w-full py-2.5 px-4 font-pixel text-[11px] font-bold uppercase disabled:opacity-50 cursor-pointer active:translate-y-0.5"
-              style={{
-                backgroundColor: '#F7C072',
-                color: '#2A1308',
-                border: '3px solid #36180A',
-                boxShadow:
-                  'inset 0 2px 0 0 #FFD79A, inset 0 -2px 0 0 #D18C3C, 0 3px 0 0 rgba(54,24,10,0.35)',
-              }}
-            >
-              {googleLoading ? 'Opening Google Sign-In…' : 'Continue with Google'}
-            </button>
-          </>
-        )}
       </div>
     </div>
   );
@@ -621,9 +598,71 @@ export function VinylCrateDrawer({
                   <PixelNextGlyph />
                 </button>
                 {activeTrack && (
-                  <span className="font-pixel text-[10px] font-bold tabular-nums text-[#5C2A11] ml-1">
-                    {formatMs(activeTrack.durationMs)}
-                  </span>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onToggleLikeTrack(activeTrack)}
+                      title={
+                        likedTrackIds[activeTrack.id]
+                          ? `Remove "${activeTrack.title}" from Liked Songs`
+                          : `Like "${activeTrack.title}"`
+                      }
+                      aria-label={
+                        likedTrackIds[activeTrack.id]
+                          ? `Unlike ${activeTrack.title}`
+                          : `Like ${activeTrack.title}`
+                      }
+                      aria-pressed={Boolean(likedTrackIds[activeTrack.id])}
+                      className="w-9 h-9 flex items-center justify-center cursor-pointer active:translate-y-0.5"
+                      style={{
+                        backgroundColor: likedTrackIds[activeTrack.id] ? '#F7C072' : '#FDE2C4',
+                        border: '2px solid #36180A',
+                        boxShadow: likedTrackIds[activeTrack.id]
+                          ? 'inset 0 2px 0 0 #FFD79A, inset 0 -2px 0 0 #C87F2D, 0 2px 0 0 rgba(54,24,10,0.35)'
+                          : 'inset 0 2px 0 0 #FFF2E0, inset 0 -2px 0 0 #DFB484, 0 2px 0 0 rgba(54,24,10,0.35)',
+                      }}
+                    >
+                      <PixelHeartGlyph
+                        filled={Boolean(likedTrackIds[activeTrack.id])}
+                        size={16}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={savingToCrate}
+                      onClick={() => {
+                        if (isCurrentInCrate) {
+                          onOpenSavedCrate();
+                        } else {
+                          onSaveCurrentToCrate();
+                        }
+                      }}
+                      title={
+                        isCurrentInCrate
+                          ? `"${activeTrack.album || activeTrack.title}" is in Bitdepth Vinyl Crate (click to open)`
+                          : `Save full album "${activeTrack.album || activeTrack.title}" to Bitdepth Vinyl Crate`
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 h-9 font-pixel text-[9px] font-bold uppercase whitespace-nowrap shrink-0 cursor-pointer active:translate-y-0.5 disabled:opacity-60"
+                      style={{
+                        backgroundColor: isCurrentInCrate ? '#6CC48E' : '#E88B63',
+                        color: '#2A1308',
+                        border: '2px solid #36180A',
+                        boxShadow: isCurrentInCrate
+                          ? 'inset 0 2px 0 0 #9AE5B6, inset 0 -2px 0 0 #459666, 0 2px 0 0 rgba(54,24,10,0.35)'
+                          : 'inset 0 2px 0 0 #FFB494, inset 0 -2px 0 0 #B55632, 0 2px 0 0 rgba(54,24,10,0.35)',
+                      }}
+                    >
+                      <PixelCrateGlyph saved={isCurrentInCrate} size={16} />
+                      <span>
+                        {savingToCrate
+                          ? 'Saving…'
+                          : isCurrentInCrate
+                            ? 'In Crate ✓'
+                            : '+ Vinyl Crate'}
+                      </span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>

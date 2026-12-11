@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { CharacterActivity, CharacterProfile, TimeOfDay } from '../types/bitdepth';
+import type {
+  CharacterActivity,
+  CharacterProfile,
+  CraftedDrinkRecord,
+  TimeOfDay,
+} from '../types/bitdepth';
+import { getBlendedDrinkPalette } from './BaristaWorkstationCanvas';
 
 interface PixelCharacterSpriteProps {
   profile: CharacterProfile;
@@ -7,6 +13,7 @@ interface PixelCharacterSpriteProps {
   beatPulse: number;
   seated?: boolean;
   holdingMug?: boolean;
+  heldDrink?: CraftedDrinkRecord | null;
   waving?: boolean;
   walking?: boolean;
   facingLeft?: boolean;
@@ -56,6 +63,7 @@ export function PixelCharacterSprite({
   beatPulse,
   seated = false,
   holdingMug = false,
+  heldDrink = null,
   waving = false,
   walking = false,
   facingLeft = false,
@@ -77,6 +85,7 @@ export function PixelCharacterSprite({
   const [actionFrame, setActionFrame] = useState(0);
   const [danceFrame, setDanceFrame] = useState(0);
   const [tailWag, setTailWag] = useState(false);
+  const [drinkTick, setDrinkTick] = useState(0);
 
   useEffect(() => {
     const blinkTimer = window.setInterval(() => {
@@ -128,6 +137,17 @@ export function PixelCharacterSprite({
     return () => window.clearInterval(timer);
   }, [profile.companion]);
 
+  useEffect(() => {
+    if (!holdingMug && !heldDrink && activity !== 'sitting-booth' && activity !== 'brewing') {
+      setDrinkTick(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setDrinkTick((t) => (t + 1) % 16);
+    }, 520);
+    return () => window.clearInterval(timer);
+  }, [holdingMug, heldDrink, activity]);
+
   // 16-bit warm-tinted shading ramps (keeps the blocky chibi style rich and grounded)
   const outline = '#2A1816';
   const skinLight = shadeHex(profile.skinTone, 10);
@@ -151,17 +171,35 @@ export function PixelCharacterSprite({
 
   const faceStyle = profile.faceStyle ?? 'cozy';
   const activePose: CharacterActivity = walking || dancing ? 'idle' : activity;
-  const isSipping = activePose === 'sitting-booth' && actionFrame === 2;
   const isWavingPose = !dancing && (waving || activePose === 'train');
-  const showMug =
-    !dancing &&
-    (holdingMug || activePose === 'sitting-booth' || activePose === 'brewing') &&
-    !isWavingPose &&
-    activePose !== 'crates' &&
-    activePose !== 'telescope';
-
   const isPlacingRecord = !dancing && placingRecordStage !== 'none';
   const showCarryingSleeve = !dancing && carryingRecord && !isPlacingRecord && !isWavingPose;
+  const showMug =
+    !dancing &&
+    !isPlacingRecord &&
+    !showCarryingSleeve &&
+    (holdingMug || Boolean(heldDrink) || activePose === 'sitting-booth' || activePose === 'brewing') &&
+    !isWavingPose &&
+    activePose !== 'crates' &&
+    activePose !== 'telescope' &&
+    activePose !== 'turntable';
+  const isSipping =
+    showMug &&
+    ((activePose === 'sitting-booth' && actionFrame === 2) ||
+      (Boolean(heldDrink) &&
+        activePose === 'idle' &&
+        !walking &&
+        (drinkTick === 11 || drinkTick === 12)));
+
+  const heldDrinkPalette = heldDrink
+    ? getBlendedDrinkPalette(
+        heldDrink.base,
+        heldDrink.teaVariety ?? 'matcha',
+        heldDrink.milk,
+        heldDrink.milk !== 'none',
+        heldDrink.toppings.includes('cream')
+      )
+    : null;
 
   // Double-resolution (48x68) vertical bob & lean offsets matching the 16-bit world grid
   const danceSwayX = dancing ? (danceFrame === 0 ? -2 : danceFrame === 2 ? 2 : 0) : 0;
@@ -850,45 +888,248 @@ export function PixelCharacterSprite({
             </g>
           )}
 
-          {/* 3. Steaming Ceramic Coffee Mug */}
-          {showMug && (
-            <g
-              transform={
-                isSipping
-                  ? 'translate(-4, -14)'
-                  : activePose === 'sitting-booth'
-                    ? 'translate(0, -6)'
-                    : activePose === 'brewing'
-                      ? `translate(4, ${actionFrame % 2 === 0 ? -6 : -8})`
-                      : 'translate(0, 0)'
-              }
-            >
-              <rect x="37" y="37" width="8" height="8" fill={outline} />
-              <rect x="38" y="38" width="6" height="6" fill="#F0E3CE" />
-              <rect x="38" y="38" width="2" height="5" fill="#FFF7EB" />
-              <rect x="42" y="39" width="2" height="5" fill="#D4C0A2" />
-              <rect x="44" y="39" width="3" height="4" fill={outline} />
-              <rect x="44" y="40" width="2" height="2" fill="#E6D5BC" />
-              <rect x="39" y="38" width="4" height="2" fill="#633620" />
-              {/* Animated warm pixel steam wisps */}
-              <rect
-                x={actionFrame % 2 === 0 ? 40 : 41}
-                y={actionFrame % 2 === 0 ? 34 : 32}
-                width="2"
-                height="2"
-                fill="rgba(255, 246, 232, 0.75)"
-              />
-              {activePose === 'brewing' && (
-                <rect
-                  x={actionFrame % 2 === 0 ? 42 : 39}
-                  y="28"
-                  width="2"
-                  height="2"
-                  fill="rgba(255, 246, 232, 0.52)"
-                />
-              )}
-            </g>
-          )}
+          {/* 3. Held Crafted Drink (exact custom mug or iced café glass + toppings) or Default Café Mug */}
+          {showMug && (() => {
+            const mugTransform = isSipping
+              ? 'translate(-4, -14)'
+              : activePose === 'sitting-booth'
+                ? 'translate(0, -6)'
+                : activePose === 'brewing'
+                  ? `translate(4, ${actionFrame % 2 === 0 ? -6 : -8})`
+                  : `translate(0, ${walking && walkFrame === 0 ? -2 : 0})`;
+
+            const steamPhase = drinkTick % 2;
+
+            if (!heldDrink || !heldDrinkPalette) {
+              return (
+                <g transform={mugTransform}>
+                  <rect x="37" y="37" width="8" height="8" fill={outline} />
+                  <rect x="38" y="38" width="6" height="6" fill="#F0E3CE" />
+                  <rect x="38" y="38" width="2" height="5" fill="#FFF7EB" />
+                  <rect x="42" y="39" width="2" height="5" fill="#D4C0A2" />
+                  <rect x="44" y="39" width="3" height="4" fill={outline} />
+                  <rect x="44" y="40" width="2" height="2" fill="#E6D5BC" />
+                  <rect x="39" y="38" width="4" height="2" fill="#633620" />
+                  <rect
+                    x={steamPhase === 0 ? 40 : 41}
+                    y={steamPhase === 0 ? 34 : 32}
+                    width="2"
+                    height="2"
+                    fill="rgba(255, 246, 232, 0.78)"
+                  />
+                  {activePose === 'brewing' && (
+                    <rect
+                      x={steamPhase === 0 ? 42 : 39}
+                      y="28"
+                      width="2"
+                      height="2"
+                      fill="rgba(255, 246, 232, 0.55)"
+                    />
+                  )}
+                </g>
+              );
+            }
+
+            const isGlass = heldDrink.vessel === 'cafe-glass';
+            const isIced = heldDrink.iced;
+            const hasWhip = heldDrink.toppings.includes('whipped-cream');
+            const hasCream = heldDrink.toppings.includes('cream');
+            const hasCaramel = heldDrink.toppings.includes('caramel');
+            const hasHoney = heldDrink.toppings.includes('honey');
+            const hasCinnamon = heldDrink.toppings.includes('cinnamon');
+            const hasCocoa = heldDrink.toppings.includes('cocoa');
+            const hasMarshmallows = heldDrink.toppings.includes('marshmallows');
+            const hasSugar = heldDrink.toppings.includes('sugar');
+            const hasFoam =
+              heldDrink.milkSteamed && (heldDrink.milk === 'whole' || heldDrink.milk === 'oat');
+            const isLayeredLatte =
+              heldDrink.base === 'espresso' &&
+              heldDrink.milk !== 'none' &&
+              heldDrink.milk !== 'hot-water';
+
+            // Rim vertical anchor: glass sits slightly taller than ceramic mug
+            const rimY = isGlass ? 35 : 36;
+            const toppingTopY = hasWhip ? rimY - 4 : rimY - 1;
+
+            return (
+              <g transform={mugTransform}>
+                {/* Iced café straw rising behind toppings */}
+                {isIced && (
+                  <>
+                    <rect x="41" y={rimY - 6} width="3" height="7" fill={outline} />
+                    <rect x="42" y={rimY - 5} width="1" height="6" fill="#F4E2C6" />
+                    <rect x="42" y={rimY - 4} width="1" height="1" fill="#D95E44" />
+                    <rect x="42" y={rimY - 2} width="1" height="1" fill="#D95E44" />
+                  </>
+                )}
+
+                {isGlass ? (
+                  <>
+                    {/* Clear 16-bit Café Glass filled with exact blended drink color */}
+                    <rect x="36" y="34" width="9" height="11" fill={outline} />
+                    {/* Glass inner shell */}
+                    <rect x="37" y="35" width="7" height="9" fill="#DCECF4" />
+                    {/* Exact drink body */}
+                    <rect x="37" y="36" width="7" height="7" fill={heldDrinkPalette.body} />
+                    <rect
+                      x="42"
+                      y="36"
+                      width="2"
+                      height="7"
+                      fill={shadeHex(heldDrinkPalette.body, -18)}
+                    />
+                    {/* Espresso bottom gradient layer for iced/hot glass lattes */}
+                    {isLayeredLatte && (
+                      <rect x="37" y="41" width="7" height="2" fill="#4E2510" />
+                    )}
+                    {/* Top foam or liquid highlight rim */}
+                    <rect
+                      x="37"
+                      y="36"
+                      width="7"
+                      height="1"
+                      fill={hasFoam ? '#FFF9EE' : hasCream ? '#FFF2D6' : heldDrinkPalette.top}
+                    />
+                    {/* Translucent floating ice cubes */}
+                    {isIced && (
+                      <>
+                        <rect x="38" y="36" width="2" height="2" fill="#E8F9FF" />
+                        <rect x="38" y="36" width="1" height="1" fill="#FFFFFF" />
+                        <rect x="41" y="38" width="2" height="2" fill="#CDEEFF" />
+                      </>
+                    )}
+                    {/* Crisp glass specular highlight & thick glass base */}
+                    <rect x="38" y="36" width="1" height="6" fill="rgba(255, 255, 255, 0.48)" />
+                    <rect x="37" y="43" width="7" height="1" fill="#CFE4EE" />
+                  </>
+                ) : (
+                  <>
+                    {/* Classic 16-bit Warm Ceramic Café Mug */}
+                    <rect x="36" y="36" width="9" height="9" fill={outline} />
+                    <rect x="37" y="38" width="7" height="6" fill="#F2E4CE" />
+                    <rect x="37" y="38" width="2" height="6" fill="#FFF9EF" />
+                    <rect x="42" y="39" width="2" height="5" fill="#D5C0A2" />
+                    {/* Mug handle */}
+                    <rect x="44" y="38" width="3" height="5" fill={outline} />
+                    <rect x="44" y="39" width="2" height="3" fill="#E6D4BA" />
+                    <rect x="45" y="40" width="1" height="1" fill={outline} />
+                    {/* Colored drink band / emblem on ceramic mug front so drink type reads clearly */}
+                    <rect x="38" y="40" width="5" height="2" fill={heldDrinkPalette.body} />
+                    <rect x="38" y="40" width="2" height="1" fill={heldDrinkPalette.top} />
+                    {/* Visible drink surface at open mug rim */}
+                    <rect x="37" y="36" width="7" height="2" fill={heldDrinkPalette.body} />
+                    <rect
+                      x="38"
+                      y="36"
+                      width="5"
+                      height="1"
+                      fill={hasFoam ? '#FFF9EE' : hasCream ? '#FFF2D6' : heldDrinkPalette.top}
+                    />
+                    {/* Ice cubes peeking over rim if iced in a mug */}
+                    {isIced && (
+                      <>
+                        <rect x="38" y="35" width="2" height="2" fill="#E6F8FF" />
+                        <rect x="41" y="35" width="2" height="2" fill="#CBEBFF" />
+                      </>
+                    )}
+                  </>
+                )}
+
+                {/* Sweet Cream swirl layer when topped without whip */}
+                {hasCream && !hasWhip && (
+                  <>
+                    <rect x="37" y={rimY} width="7" height="1" fill="#FFF5DF" />
+                    <rect x="39" y={rimY + 1} width="3" height="1" fill="#FCEAC8" />
+                  </>
+                )}
+
+                {/* Fluffy 3-tier Whipped Cream Dome */}
+                {hasWhip && (
+                  <>
+                    <rect x="36" y={rimY - 2} width="9" height="3" fill={outline} />
+                    <rect x="37" y={rimY - 4} width="7" height="3" fill={outline} />
+                    <rect x="39" y={rimY - 5} width="3" height="2" fill={outline} />
+                    <rect x="37" y={rimY - 1} width="7" height="2" fill="#FFFDF8" />
+                    <rect x="38" y={rimY - 3} width="5" height="2" fill="#FFFFFF" />
+                    <rect x="40" y={rimY - 4} width="2" height="1" fill="#FFFDF8" />
+                    <rect x="42" y={rimY - 1} width="2" height="2" fill="#E9DEC9" />
+                  </>
+                )}
+
+                {/* Mini Marshmallows perched on top */}
+                {hasMarshmallows && (
+                  <>
+                    <rect x="37" y={hasWhip ? rimY - 2 : rimY - 1} width="2" height="2" fill="#FFF8F5" />
+                    <rect x="41" y={hasWhip ? rimY - 2 : rimY - 1} width="2" height="2" fill="#FFD4E0" />
+                    <rect x="39" y={hasWhip ? rimY - 3 : rimY - 2} width="2" height="2" fill="#FFFFFF" />
+                  </>
+                )}
+
+                {/* Caramel Drizzle */}
+                {hasCaramel && (
+                  <>
+                    <rect x="38" y={hasWhip ? rimY - 2 : rimY} width="2" height="1" fill="#D46E1B" />
+                    <rect x="40" y={hasWhip ? rimY - 1 : rimY} width="2" height="1" fill="#B85912" />
+                    <rect x="42" y={hasWhip ? rimY - 2 : rimY} width="1" height="1" fill="#E38228" />
+                  </>
+                )}
+
+                {/* Honey Drizzle */}
+                {hasHoney && (
+                  <>
+                    <rect x="38" y={hasWhip ? rimY - 1 : rimY} width="2" height="1" fill="#F5B82E" />
+                    <rect x="41" y={hasWhip ? rimY - 2 : rimY} width="2" height="1" fill="#FFD056" />
+                  </>
+                )}
+
+                {/* Cinnamon Spice Flecks */}
+                {hasCinnamon && (
+                  <>
+                    <rect x="38" y={hasWhip ? rimY - 3 : rimY} width="1" height="1" fill="#B8531F" />
+                    <rect x="40" y={hasWhip ? rimY - 2 : rimY} width="1" height="1" fill="#9E4215" />
+                    <rect x="42" y={hasWhip ? rimY - 1 : rimY} width="1" height="1" fill="#C45D25" />
+                  </>
+                )}
+
+                {/* Dark Cocoa Dust */}
+                {hasCocoa && (
+                  <>
+                    <rect x="39" y={hasWhip ? rimY - 3 : rimY} width="1" height="1" fill="#4A2110" />
+                    <rect x="41" y={hasWhip ? rimY - 2 : rimY} width="1" height="1" fill="#5D2B16" />
+                    <rect x="38" y={hasWhip ? rimY - 1 : rimY} width="1" height="1" fill="#3C190B" />
+                  </>
+                )}
+
+                {/* Sugar Sparkle Crystals */}
+                {hasSugar && (
+                  <>
+                    <rect x="39" y={hasWhip ? rimY - 2 : rimY - 1} width="1" height="1" fill="#FFFFFF" />
+                    <rect x="42" y={hasWhip ? rimY - 3 : rimY} width="1" height="1" fill="#FFFDF5" />
+                  </>
+                )}
+
+                {/* Rising warm pixel steam wisps for hot drinks */}
+                {!isIced && (
+                  <>
+                    <rect
+                      x={steamPhase === 0 ? 39 : 40}
+                      y={toppingTopY - (steamPhase === 0 ? 3 : 4)}
+                      width="2"
+                      height="2"
+                      fill="rgba(255, 248, 236, 0.78)"
+                    />
+                    <rect
+                      x={steamPhase === 0 ? 41 : 38}
+                      y={toppingTopY - (steamPhase === 0 ? 6 : 7)}
+                      width="2"
+                      height="1"
+                      fill="rgba(255, 248, 236, 0.48)"
+                    />
+                  </>
+                )}
+              </g>
+            );
+          })()}
 
           {/* Cozy Knit Scarf accessory */}
           {profile.accessory === 'scarf' && (
